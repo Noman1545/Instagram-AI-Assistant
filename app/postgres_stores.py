@@ -1,12 +1,15 @@
-"""PostgreSQL 18 adapters using psycopg 3 and its SCRAM-SHA-256 support."""
+"""PostgreSQL 18 adapters using psycopg 3 with SCRAM-SHA-256 support."""
 
 from __future__ import annotations
 
-from psycopg import AsyncConnection
+import asyncio
+from collections.abc import Callable
+
+from psycopg import Connection, connect
 
 from app.router import (
-    ConversationMessage,
     ConversationMemoryStore,
+    ConversationMessage,
     IdempotencyStore,
     MessageRole,
 )
@@ -35,14 +38,31 @@ CREATE INDEX IF NOT EXISTS instagram_conversation_messages_session_id_id_idx
 ON instagram_conversation_messages (session_id, id)
 """
 
+def _with_connection[Result](
+    dsn: str,
+    operation: Callable[[Connection[object]], Result],
+) -> Result:
+    with connect(dsn) as connection:
+        return operation(connection)
+
+
+async def _run_db[Result](
+    dsn: str,
+    operation: Callable[[Connection[object]], Result],
+) -> Result:
+    return await asyncio.to_thread(_with_connection, dsn, operation)
+
 
 async def initialize_postgres_tables(dsn: str) -> None:
     """Create the idempotency and conversation tables if they do not exist."""
-    async with await AsyncConnection.connect(dsn) as connection:
-        async with connection.cursor() as cursor:
-            await cursor.execute(_CREATE_IDEMPOTENCY_TABLE)
-            await cursor.execute(_CREATE_HISTORY_TABLE)
-            await cursor.execute(_CREATE_HISTORY_INDEX)
+
+    def initialize(connection: Connection[object]) -> None:
+        with connection.cursor() as cursor:
+            cursor.execute(_CREATE_IDEMPOTENCY_TABLE)
+            cursor.execute(_CREATE_HISTORY_TABLE)
+            cursor.execute(_CREATE_HISTORY_INDEX)
+
+    await _run_db(dsn, initialize)
 
 
 class PostgresIdempotencyStore(IdempotencyStore):
@@ -52,9 +72,9 @@ class PostgresIdempotencyStore(IdempotencyStore):
         self._dsn = dsn
 
     async def claim(self, session_id: str, message_id: str) -> bool:
-        async with await AsyncConnection.connect(self._dsn) as connection:
-            async with connection.cursor() as cursor:
-                await cursor.execute(
+        def claim_message(connection: Connection[object]) -> bool:
+            with connection.cursor() as cursor:
+                cursor.execute(
                     """
                     INSERT INTO instagram_message_idempotency
                         (session_id, message_id)
@@ -65,10 +85,12 @@ class PostgresIdempotencyStore(IdempotencyStore):
                 )
                 return cursor.rowcount == 1
 
+        return await _run_db(self._dsn, claim_message)
+
     async def mark_processed(self, session_id: str, message_id: str) -> None:
-        async with await AsyncConnection.connect(self._dsn) as connection:
-            async with connection.cursor() as cursor:
-                await cursor.execute(
+        def complete_message(connection: Connection[object]) -> None:
+            with connection.cursor() as cursor:
+                cursor.execute(
                     """
                     UPDATE instagram_message_idempotency
                     SET status = 'processed'
@@ -81,10 +103,12 @@ class PostgresIdempotencyStore(IdempotencyStore):
                 if cursor.rowcount != 1:
                     raise RuntimeError("Cannot complete an unclaimed message")
 
+        await _run_db(self._dsn, complete_message)
+
     async def release(self, session_id: str, message_id: str) -> None:
-        async with await AsyncConnection.connect(self._dsn) as connection:
-            async with connection.cursor() as cursor:
-                await cursor.execute(
+        def release_message(connection: Connection[object]) -> None:
+            with connection.cursor() as cursor:
+                cursor.execute(
                     """
                     DELETE FROM instagram_message_idempotency
                     WHERE session_id = %s
@@ -93,6 +117,8 @@ class PostgresIdempotencyStore(IdempotencyStore):
                     """,
                     (session_id, message_id),
                 )
+
+        await _run_db(self._dsn, release_message)
 
 
 class PostgresConversationMemory(ConversationMemoryStore):
@@ -113,9 +139,11 @@ class PostgresConversationMemory(ConversationMemoryStore):
         if resolved_limit < 1:
             raise ValueError("limit must be positive")
 
-        async with await AsyncConnection.connect(self._dsn) as connection:
-            async with connection.cursor() as cursor:
-                await cursor.execute(
+        def load_messages(
+            connection: Connection[object],
+        ) -> tuple[ConversationMessage, ...]:
+            with connection.cursor() as cursor:
+                cursor.execute(
                     """
                     SELECT role, content
                     FROM instagram_conversation_messages
@@ -125,12 +153,13 @@ class PostgresConversationMemory(ConversationMemoryStore):
                     """,
                     (session_id, resolved_limit),
                 )
-                rows = await cursor.fetchall()
+                rows = cursor.fetchall()
+            return tuple(
+                ConversationMessage(role=role, content=content)
+                for role, content in reversed(rows)
+            )
 
-        return tuple(
-            ConversationMessage(role=role, content=content)
-            for role, content in reversed(rows)
-        )
+        return await _run_db(self._dsn, load_messages)
 
     async def save_message(
         self,
@@ -138,9 +167,9 @@ class PostgresConversationMemory(ConversationMemoryStore):
         role: MessageRole,
         content: str,
     ) -> None:
-        async with await AsyncConnection.connect(self._dsn) as connection:
-            async with connection.cursor() as cursor:
-                await cursor.execute(
+        def insert_message(connection: Connection[object]) -> None:
+            with connection.cursor() as cursor:
+                cursor.execute(
                     """
                     INSERT INTO instagram_conversation_messages
                         (session_id, role, content)
@@ -149,25 +178,28 @@ class PostgresConversationMemory(ConversationMemoryStore):
                     (session_id, role, content),
                 )
 
+        await _run_db(self._dsn, insert_message)
+
     async def save_turn(
         self,
         session_id: str,
         user_message: str,
         assistant_message: str,
     ) -> None:
-        async with await AsyncConnection.connect(self._dsn) as connection:
-            async with connection.transaction():
-                async with connection.cursor() as cursor:
-                    await cursor.execute(
-                        """
-                        INSERT INTO instagram_conversation_messages
-                            (session_id, role, content)
-                        VALUES (%s, 'user', %s), (%s, 'assistant', %s)
-                        """,
-                        (
-                            session_id,
-                            user_message,
-                            session_id,
-                            assistant_message,
-                        ),
-                    )
+        def insert_turn(connection: Connection[object]) -> None:
+            with connection.transaction(), connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    INSERT INTO instagram_conversation_messages
+                        (session_id, role, content)
+                    VALUES (%s, 'user', %s), (%s, 'assistant', %s)
+                    """,
+                    (
+                        session_id,
+                        user_message,
+                        session_id,
+                        assistant_message,
+                    ),
+                )
+
+        await _run_db(self._dsn, insert_turn)

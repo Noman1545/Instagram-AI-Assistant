@@ -7,7 +7,15 @@ from collections.abc import Sequence
 import httpx
 import pytest
 
-from app.handlers import create_text_reply_handler, create_voice_reply_handler
+from app.handlers import (
+    DEFAULT_REPLY,
+    ElevenLabsVoice,
+    GeminiCompletion,
+    MetaGraphDMClient,
+    create_live_handlers,
+    create_text_reply_handler,
+    create_voice_reply_handler,
+)
 from app.ig_webhook import IncomingMessageEvent, create_app
 from app.router import (
     ConversationMessage,
@@ -42,7 +50,14 @@ def webhook_payload() -> dict[str, object]:
                         "sender": {"id": "sender-1"},
                         "message": {
                             "mid": "audio-1",
-                            "attachments": [{"type": "audio"}],
+                            "attachments": [
+                                {
+                                    "type": "audio",
+                                    "payload": {
+                                        "url": "https://scontent.cdninstagram.com/audio"
+                                    },
+                                }
+                            ],
                         },
                     },
                     {
@@ -111,6 +126,8 @@ def test_signed_webhook_dispatches_all_kinds_and_deduplicates(
         _event: IncomingMessageEvent,
         _history: Sequence[ConversationMessage],
     ) -> str:
+        assert _event.kind == "text"
+        assert _history == ()
         received.append("text")
         return "text reply"
 
@@ -118,6 +135,11 @@ def test_signed_webhook_dispatches_all_kinds_and_deduplicates(
         _event: IncomingMessageEvent,
         _history: Sequence[ConversationMessage],
     ) -> str:
+        assert _event.kind == "audio"
+        assert tuple(message.content for message in _history) == (
+            "hello",
+            "text reply",
+        )
         received.append("audio")
         return "voice reply"
 
@@ -167,9 +189,11 @@ def test_handler_failure_releases_claim_without_saving_history() -> None:
         attempts = 0
 
         async def handler(
-            event: IncomingMessageEvent,
-            history: Sequence[ConversationMessage],
+            _event: IncomingMessageEvent,
+            _history: Sequence[ConversationMessage],
         ) -> str:
+            assert _event.kind == "text"
+            assert _history == ()
             nonlocal attempts
             attempts += 1
             if attempts == 1:
@@ -218,6 +242,8 @@ def test_reply_handlers_provide_fallbacks_and_optional_tts() -> None:
             _prompt: str,
             _messages: Sequence[ConversationMessage],
         ) -> str:
+            assert _prompt == "hello"
+            assert _messages == ()
             raise RuntimeError("LLM unavailable")
 
         text_handler = create_text_reply_handler(failed_completion, fallback="fallback")
@@ -233,15 +259,19 @@ def test_reply_handlers_provide_fallbacks_and_optional_tts() -> None:
         ) == "fallback"
 
         async def speech_to_text(_message: IncomingMessageEvent) -> str:
+            assert _message.kind == "audio"
             return "transcribed question"
 
         async def completion(
             _prompt: str,
             _messages: Sequence[ConversationMessage],
         ) -> str:
+            assert _prompt == "transcribed question"
+            assert _messages == ()
             return "voice answer"
 
         async def text_to_speech(_text: str) -> bytes:
+            assert _text == "voice answer"
             return b"audio-content"
 
         voice_handler = create_voice_reply_handler(
@@ -251,5 +281,105 @@ def test_reply_handlers_provide_fallbacks_and_optional_tts() -> None:
         )
         reply = await voice_handler(event, history)
         assert reply == HandlerReply(text="voice answer", audio=b"audio-content")
+
+    asyncio.run(scenario())
+
+
+def test_live_handlers_use_safe_fallbacks_when_keys_are_missing() -> None:
+    async def scenario() -> None:
+        text_handler, voice_handler = create_live_handlers({})
+        text_event = IncomingMessageEvent(
+            session_id="ig:sender-1",
+            sender_id="sender-1",
+            message_id="local-text",
+            kind="text",
+            text="hello",
+        )
+        audio_event = IncomingMessageEvent(
+            session_id="ig:sender-1",
+            sender_id="sender-1",
+            message_id="local-audio",
+            kind="audio",
+        )
+        assert await text_handler(text_event, ()) == DEFAULT_REPLY
+        assert await voice_handler(audio_event, ()) == DEFAULT_REPLY
+        assert await MetaGraphDMClient("").send_text("sender-1", "reply") is False
+
+    asyncio.run(scenario())
+
+
+def test_gemini_and_meta_clients_use_expected_api_requests() -> None:
+    async def scenario() -> None:
+        calls: list[httpx.Request] = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            calls.append(request)
+            if request.url.host == "generativelanguage.googleapis.com":
+                assert request.headers["x-goog-api-key"] == "gemini-test"
+                return httpx.Response(
+                    200,
+                    json={
+                        "candidates": [
+                            {"content": {"parts": [{"text": "generated reply"}]}}
+                        ]
+                    },
+                )
+            assert request.url == (
+                "https://graph.facebook.com/v22.0/me/messages"
+            )
+            assert request.headers["authorization"] == "Bearer ig-test"
+            assert request.read() == (
+                b'{"recipient":{"id":"recipient-1"},"message":{"text":"DM reply"}}'
+            )
+            return httpx.Response(200, json={"message_id": "outbound-1"})
+
+        transport = httpx.MockTransport(handler)
+        completion = GeminiCompletion("gemini-test", transport=transport)
+        generated = await completion("question", ())
+        dm_client = MetaGraphDMClient("ig-test", transport=transport)
+        sent = await dm_client.send_text("recipient-1", "DM reply")
+
+        assert generated == "generated reply"
+        assert sent is True
+        assert len(calls) == 2
+
+    asyncio.run(scenario())
+
+
+def test_elevenlabs_voice_transcribes_and_synthesizes_with_configured_key() -> None:
+    async def scenario() -> None:
+        calls: list[httpx.Request] = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            calls.append(request)
+            if request.url.host == "scontent.cdninstagram.com":
+                return httpx.Response(
+                    200,
+                    content=b"audio-data",
+                    headers={"content-type": "audio/mp4"},
+                )
+            assert request.headers["xi-api-key"] == "eleven-test"
+            if request.url.path == "/v1/speech-to-text":
+                assert request.method == "POST"
+                return httpx.Response(200, json={"text": "spoken question"})
+            assert request.url.path == "/v1/text-to-speech/voice-test"
+            return httpx.Response(200, content=b"spoken-reply-audio")
+
+        voice = ElevenLabsVoice(
+            "eleven-test",
+            voice_id="voice-test",
+            transport=httpx.MockTransport(handler),
+        )
+        event = IncomingMessageEvent(
+            session_id="ig:sender-1",
+            sender_id="sender-1",
+            message_id="voice-in-1",
+            kind="audio",
+            audio_url="https://scontent.cdninstagram.com/message/audio",
+        )
+
+        assert await voice.transcribe(event) == "spoken question"
+        assert await voice.synthesize("spoken reply") == b"spoken-reply-audio"
+        assert len(calls) == 3
 
     asyncio.run(scenario())

@@ -50,12 +50,16 @@ class EventRouterTests(unittest.IsolatedAsyncioTestCase):
             _event: IncomingMessageEvent,
             _history: Sequence[ConversationMessage],
         ) -> str:
+            self.assertEqual(_event.kind, "text")
+            self.assertEqual(_history, ())
             self.fail("audio events must not call the text handler")
 
         async def voice_handler(
             _event: IncomingMessageEvent,
             _history: Sequence[ConversationMessage],
         ) -> str:
+            self.assertEqual(_event.kind, "audio")
+            self.assertEqual(_history, ())
             return "transcribed and answered"
 
         router = EventRouter(text_handler=text_handler, voice_handler=voice_handler)
@@ -72,6 +76,7 @@ class EventRouterTests(unittest.IsolatedAsyncioTestCase):
         ) -> str:
             nonlocal calls
             calls += 1
+            self.assertEqual(_event.message_id, "mid.1")
             self.assertEqual(_history, ())
             return "hello back"
 
@@ -105,6 +110,8 @@ class EventRouterTests(unittest.IsolatedAsyncioTestCase):
             _event: IncomingMessageEvent,
             _history: Sequence[ConversationMessage],
         ) -> str:
+            self.assertEqual(_event.kind, "text")
+            self.assertEqual(_history, ())
             nonlocal calls
             calls += 1
             if calls == 1:
@@ -127,6 +134,8 @@ class EventRouterTests(unittest.IsolatedAsyncioTestCase):
             _event: IncomingMessageEvent,
             _history: Sequence[ConversationMessage],
         ) -> str:
+            self.assertEqual(_event.kind, "unsupported")
+            self.assertEqual(_history, ())
             self.fail("unsupported events must not call a reply handler")
 
         router = EventRouter(text_handler=handler, voice_handler=handler, memory=memory)

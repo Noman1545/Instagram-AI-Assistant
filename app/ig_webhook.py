@@ -24,6 +24,7 @@ class IncomingMessageEvent:
     message_id: str
     kind: EventKind
     text: str | None = None
+    audio_url: str | None = None
 
 
 class EventDispatcher(Protocol):
@@ -102,6 +103,16 @@ def extract_message_events(
                     if isinstance(first_attachment, Mapping)
                     else None
                 )
+                attachment_payload = (
+                    first_attachment.get("payload")
+                    if isinstance(first_attachment, Mapping)
+                    else None
+                )
+                audio_url = (
+                    attachment_payload.get("url")
+                    if isinstance(attachment_payload, Mapping)
+                    else None
+                )
                 events.append(
                     IncomingMessageEvent(
                         session_id=session_id,
@@ -112,6 +123,7 @@ def extract_message_events(
                             if attachment_type == "audio"
                             else "unsupported"
                         ),
+                        audio_url=audio_url if isinstance(audio_url, str) else None,
                     )
                 )
     return events
@@ -123,15 +135,13 @@ def create_app(router: EventDispatcher | None = None) -> FastAPI:
     Pass an EventRouter backed by PostgreSQL stores to use persistent state.
     """
     if router is None:
-        from app.handlers import (
-            create_text_reply_handler,
-            create_voice_reply_handler,
-        )
+        from app.handlers import create_live_handlers
         from app.router import EventRouter
 
+        text_handler, voice_handler = create_live_handlers()
         router = EventRouter(
-            text_handler=create_text_reply_handler(),
-            voice_handler=create_voice_reply_handler(),
+            text_handler=text_handler,
+            voice_handler=voice_handler,
         )
 
     app = FastAPI()

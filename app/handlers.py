@@ -1,10 +1,15 @@
-"""Default-safe reply handler factories for LLM, RAG, and voice integrations."""
+"""Default-safe Gemini, ElevenLabs, and Instagram Messaging integrations."""
 
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
+import os
+import re
+from collections.abc import Mapping, Sequence
 from typing import Protocol
+from urllib.parse import urlsplit
+
+import httpx
 
 from app.ig_webhook import IncomingMessageEvent
 from app.router import ConversationMessage, HandlerReply, ReplyHandler
@@ -12,6 +17,10 @@ from app.router import ConversationMessage, HandlerReply, ReplyHandler
 logger = logging.getLogger(__name__)
 
 DEFAULT_REPLY = "I could not process that message right now. Please try again."
+DEFAULT_GRAPH_VERSION = "v22.0"
+DEFAULT_GEMINI_MODEL = "gemini-2.0-flash"
+MAX_AUDIO_BYTES = 25 * 1024 * 1024
+TRUSTED_AUDIO_HOSTS = ("cdninstagram.com", "fbcdn.net", "fbsbx.com")
 
 
 class TextCompletion(Protocol):
@@ -28,6 +37,181 @@ class SpeechToText(Protocol):
 
 class TextToSpeech(Protocol):
     async def __call__(self, text: str) -> bytes: ...
+
+
+class MessageSender(Protocol):
+    async def __call__(self, recipient_id: str, text: str) -> bool: ...
+
+
+class GeminiCompletion:
+    """Generate a reply with the Gemini generateContent API."""
+
+    def __init__(
+        self,
+        api_key: str,
+        *,
+        model: str = DEFAULT_GEMINI_MODEL,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        if not api_key:
+            raise ValueError("api_key must not be empty")
+        self._api_key = api_key
+        self._model = model
+        self._transport = transport
+
+    async def __call__(
+        self,
+        prompt: str,
+        history: Sequence[ConversationMessage],
+    ) -> str:
+        contents = [
+            {
+                "role": "model" if message.role == "assistant" else "user",
+                "parts": [{"text": message.content}],
+            }
+            for message in history
+        ]
+        contents.append({"role": "user", "parts": [{"text": prompt}]})
+        async with httpx.AsyncClient(
+            transport=self._transport,
+            timeout=30.0,
+        ) as client:
+            response = await client.post(
+                "https://generativelanguage.googleapis.com/v1beta/"
+                f"models/{self._model}:generateContent",
+                headers={"x-goog-api-key": self._api_key},
+                json={"contents": contents},
+            )
+            response.raise_for_status()
+            payload = response.json()
+
+        candidates = payload.get("candidates")
+        if not isinstance(candidates, list) or not candidates:
+            return ""
+        content = candidates[0].get("content")
+        if not isinstance(content, Mapping):
+            return ""
+        parts = content.get("parts")
+        if not isinstance(parts, list):
+            return ""
+        return "".join(
+            part["text"]
+            for part in parts
+            if isinstance(part, Mapping) and isinstance(part.get("text"), str)
+        )
+
+
+class ElevenLabsVoice:
+    """Transcribe Instagram audio and optionally synthesize spoken replies."""
+
+    def __init__(
+        self,
+        api_key: str,
+        *,
+        voice_id: str | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        if not api_key:
+            raise ValueError("api_key must not be empty")
+        self._api_key = api_key
+        self._voice_id = voice_id
+        self._transport = transport
+
+    async def transcribe(self, event: IncomingMessageEvent) -> str:
+        if event.audio_url is None or not _is_trusted_audio_url(event.audio_url):
+            raise ValueError("Audio event has no trusted media URL")
+        async with httpx.AsyncClient(
+            transport=self._transport,
+            timeout=30.0,
+            follow_redirects=False,
+        ) as client:
+            audio = bytearray()
+            async with client.stream("GET", event.audio_url) as download:
+                download.raise_for_status()
+                mime_type = download.headers.get(
+                    "content-type",
+                    "audio/mp4",
+                ).split(";", maxsplit=1)[0]
+                async for chunk in download.aiter_bytes():
+                    if len(audio) + len(chunk) > MAX_AUDIO_BYTES:
+                        raise ValueError("Audio attachment exceeds the supported size")
+                    audio.extend(chunk)
+            response = await client.post(
+                "https://api.elevenlabs.io/v1/speech-to-text",
+                headers={"xi-api-key": self._api_key},
+                data={"model_id": "scribe_v1"},
+                files={"file": ("instagram-audio", bytes(audio), mime_type)},
+            )
+            response.raise_for_status()
+            payload = response.json()
+        transcript = payload.get("text")
+        return transcript if isinstance(transcript, str) else ""
+
+    async def synthesize(self, text: str) -> bytes:
+        if self._voice_id is None:
+            return b""
+        async with httpx.AsyncClient(
+            transport=self._transport,
+            timeout=30.0,
+        ) as client:
+            response = await client.post(
+                "https://api.elevenlabs.io/v1/text-to-speech/"
+                f"{self._voice_id}",
+                params={"output_format": "mp3_44100_128"},
+                headers={"xi-api-key": self._api_key},
+                json={
+                    "text": text,
+                    "model_id": "eleven_multilingual_v2",
+                },
+            )
+            response.raise_for_status()
+            return response.content
+
+
+class MetaGraphDMClient:
+    """Send text DMs through the Meta Messenger Platform Instagram endpoint."""
+
+    def __init__(
+        self,
+        access_token: str | None,
+        *,
+        graph_version: str = DEFAULT_GRAPH_VERSION,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        if not re.fullmatch(r"v\d+\.\d+", graph_version):
+            raise ValueError("graph_version must look like v22.0")
+        self._access_token = access_token.strip() if access_token else ""
+        self._graph_version = graph_version
+        self._transport = transport
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self._access_token)
+
+    async def send_text(self, recipient_id: str, text: str) -> bool:
+        """Send a DM when configured; return false in local dry-run mode."""
+        if not self.enabled:
+            logger.info("Instagram DM dry-run: outbound access token is not configured")
+            return False
+        if not recipient_id or not text.strip():
+            raise ValueError("recipient_id and text must not be empty")
+        if len(text.encode("utf-8")) > 1000:
+            raise ValueError("Instagram text messages must be at most 1000 bytes")
+
+        async with httpx.AsyncClient(
+            transport=self._transport,
+            timeout=20.0,
+        ) as client:
+            response = await client.post(
+                f"https://graph.facebook.com/{self._graph_version}/me/messages",
+                headers={"Authorization": f"Bearer {self._access_token}"},
+                json={
+                    "recipient": {"id": recipient_id},
+                    "message": {"text": text},
+                },
+            )
+            response.raise_for_status()
+        return True
 
 
 def create_text_reply_handler(
@@ -84,3 +268,70 @@ def create_voice_reply_handler(
         return HandlerReply(text=reply, audio=audio) if audio else reply
 
     return handle
+
+
+def create_outbound_reply_handler(
+    handler: ReplyHandler,
+    sender: MessageSender | None,
+) -> ReplyHandler:
+    """Send generated text as a DM when configured, otherwise stay in dry-run."""
+
+    async def handle(
+        event: IncomingMessageEvent,
+        history: Sequence[ConversationMessage],
+    ) -> str | HandlerReply:
+        reply = await handler(event, history)
+        if sender is not None:
+            text = reply.text if isinstance(reply, HandlerReply) else reply
+            await sender(event.sender_id, text)
+        return reply
+
+    return handle
+
+
+def create_live_handlers(
+    environment: Mapping[str, str] | None = None,
+) -> tuple[ReplyHandler, ReplyHandler]:
+    """Build environment-configured handlers with no-network defaults."""
+    env = os.environ if environment is None else environment
+    gemini_key = env.get("GEMINI_API_KEY", "").strip()
+    elevenlabs_key = env.get("ELEVENLABS_API_KEY", "").strip()
+    access_token = env.get("IG_ACCESS_TOKEN", "").strip()
+    graph_version = env.get("IG_GRAPH_VERSION", DEFAULT_GRAPH_VERSION).strip()
+    voice_id = env.get("ELEVENLABS_VOICE_ID", "").strip()
+
+    completion = GeminiCompletion(gemini_key) if gemini_key else None
+    voice = ElevenLabsVoice(
+        elevenlabs_key,
+        voice_id=voice_id or None,
+    ) if elevenlabs_key else None
+    dm_client = MetaGraphDMClient(
+        access_token,
+        graph_version=graph_version or DEFAULT_GRAPH_VERSION,
+    )
+    sender = dm_client.send_text if dm_client.enabled else None
+
+    text_handler = create_outbound_reply_handler(
+        create_text_reply_handler(completion),
+        sender,
+    )
+    voice_handler = create_outbound_reply_handler(
+        create_voice_reply_handler(
+            voice.transcribe if voice is not None else None,
+            completion,
+            voice.synthesize if voice is not None and voice_id else None,
+        ),
+        sender,
+    )
+    return text_handler, voice_handler
+
+
+def _is_trusted_audio_url(url: str) -> bool:
+    parsed = urlsplit(url)
+    if parsed.scheme != "https" or parsed.hostname is None:
+        return False
+    hostname = parsed.hostname.lower()
+    return any(
+        hostname == domain or hostname.endswith(f".{domain}")
+        for domain in TRUSTED_AUDIO_HOSTS
+    )
