@@ -1,0 +1,52 @@
+{
+  "timezone": "Asia/Karachi",
+  "approximate_windows_enabled": false,
+  "sightings": {
+    "ramadan_start_date": null,
+    "eid_ul_fitr_date": null,
+    "eid_ul_adha_date": null
+  },
+  "events": {
+    "new_year": {
+      "enabled": true,
+      "priority": 10,
+      "fixed_date": {
+        "month": 1,
+        "day": 1
+      },
+      "active_window": {
+        "before_days": 1,
+        "after_days": 1
+      },
+      "once_per_sender_per_event": true,
+      "default_message": "Main Noman ka assistant hoon — Noman abhi busy hain, unki taraf se Happy New Year!"
+    },
+    "ramadan_mubarak": {
+      "enabled": true,
+      "priority": 50,
+      "sighting_key": "ramadan_start_date",
+      "duration_days": 30,
+      "approximate_windows": [],
+      "once_per_sender_per_event": true,
+      "default_message": "Main Noman ka assistant hoon — Noman abhi busy hain, unki taraf se Ramadan Mubarak!"
+    },
+    "eid_ul_fitr": {
+      "enabled": true,
+      "priority": 60,
+      "sighting_key": "eid_ul_fitr_date",
+      "duration_days": 3,
+      "approximate_windows": [],
+      "once_per_sender_per_event": true,
+      "default_message": "Main Noman ka assistant hoon — Noman abhi busy hain, unki taraf se Eid-ul-Fitr Mubarak!"
+    },
+    "eid_ul_adha": {
+      "enabled": true,
+      "priority": 70,
+      "sighting_key": "eid_ul_adha_date",
+      "duration_days": 4,
+      "approximate_windows": [],
+      "once_per_sender_per_event": true,
+      "default_message": "Main Noman ka assistant hoon — Noman abhi busy hain, unki taraf se Eid-ul-Adha Mubarak!"
+    }
+  }
+}

@@ -10,3 +10,4 @@ wheels/
 .venv
 .env
 /config/dm_profiles.local.json
+/config/seasonal_events.local.json

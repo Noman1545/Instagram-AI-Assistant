@@ -6,6 +6,7 @@ import logging
 import os
 import re
 from collections.abc import Mapping, Sequence
+from datetime import datetime
 from typing import TYPE_CHECKING, Protocol
 from urllib.parse import urlsplit
 
@@ -13,6 +14,13 @@ import httpx
 
 from app.profiles import PROFILE_TONES
 from app.router import ConversationMessage, HandlerReply, ReplyHandler
+from app.seasonal_events import (
+    Clock,
+    SeasonalConfig,
+    SeasonalGreetingGuard,
+    load_seasonal_config,
+    select_active_event,
+)
 
 if TYPE_CHECKING:
     from app.ig_webhook import IncomingMessageEvent
@@ -316,6 +324,42 @@ def create_outbound_reply_handler(
     return handle
 
 
+def create_seasonal_reply_handler(
+    handler: ReplyHandler,
+    config: SeasonalConfig,
+    override: str,
+    *,
+    guard: SeasonalGreetingGuard | None = None,
+    clock: Clock | None = None,
+) -> ReplyHandler:
+    """Prefer a configured seasonal greeting, then fall through to normal replies."""
+    greeting_guard = guard if guard is not None else SeasonalGreetingGuard()
+
+    async def handle(
+        event: IncomingMessageEvent,
+        history: Sequence[ConversationMessage],
+    ) -> str | HandlerReply:
+        current = clock() if clock is not None else datetime.now(config.timezone)
+        seasonal_event = select_active_event(
+            config,
+            override=override,
+            now=current,
+        )
+        if seasonal_event is not None:
+            if (
+                not seasonal_event.once_per_sender_per_event
+                or await greeting_guard.claim(
+                    event.sender_id,
+                    f"{seasonal_event.name}:"
+                    f"{seasonal_event.instance_key(config, current, override)}",
+                )
+            ):
+                return seasonal_event.message_for(event.profile_role)
+        return await handler(event, history)
+
+    return handle
+
+
 def create_live_handlers(
     environment: Mapping[str, str] | None = None,
 ) -> tuple[ReplyHandler, ReplyHandler]:
@@ -326,6 +370,8 @@ def create_live_handlers(
     access_token = env.get("IG_ACCESS_TOKEN", "").strip()
     graph_version = env.get("IG_GRAPH_VERSION", DEFAULT_GRAPH_VERSION).strip()
     voice_id = env.get("ELEVENLABS_VOICE_ID", "").strip()
+    seasonal_config, event_override = load_seasonal_config(env)
+    seasonal_guard = SeasonalGreetingGuard()
 
     completion = GeminiCompletion(gemini_key) if gemini_key else None
     voice = ElevenLabsVoice(
@@ -339,14 +385,24 @@ def create_live_handlers(
     sender = dm_client.send_text if dm_client.enabled else None
 
     text_handler = create_outbound_reply_handler(
-        create_text_reply_handler(completion),
+        create_seasonal_reply_handler(
+            create_text_reply_handler(completion),
+            seasonal_config,
+            event_override,
+            guard=seasonal_guard,
+        ),
         sender,
     )
     voice_handler = create_outbound_reply_handler(
-        create_voice_reply_handler(
-            voice.transcribe if voice is not None else None,
-            completion,
-            voice.synthesize if voice is not None and voice_id else None,
+        create_seasonal_reply_handler(
+            create_voice_reply_handler(
+                voice.transcribe if voice is not None else None,
+                completion,
+                voice.synthesize if voice is not None and voice_id else None,
+            ),
+            seasonal_config,
+            event_override,
+            guard=seasonal_guard,
         ),
         sender,
     )

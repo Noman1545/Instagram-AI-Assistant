@@ -5,6 +5,7 @@ import json
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
@@ -17,6 +18,7 @@ from app.handlers import (
     GeminiCompletion,
     MetaGraphDMClient,
     create_live_handlers,
+    create_seasonal_reply_handler,
     create_text_reply_handler,
     create_voice_reply_handler,
 )
@@ -25,6 +27,12 @@ from app.ig_webhook import app as webhook_app
 from app.ig_webhook import create_app
 from app.profiles import SenderProfileResolver
 from app.reel_bursts import InMemoryReelBurstCounter, REEL_BURST_REPLIES
+from app.seasonal_events import (
+    SeasonalConfig,
+    SeasonalGreetingGuard,
+    load_seasonal_config,
+    select_active_event,
+)
 from app.router import (
     ConversationMessage,
     EventRouter,
@@ -34,6 +42,37 @@ from app.router import (
 )
 
 APP_SECRET = "test-app-secret"
+
+
+def seasonal_settings(
+    tmp_path: Path,
+    *,
+    override: str = "auto",
+    sightings: dict[str, str | None] | None = None,
+) -> tuple[SeasonalConfig, str]:
+    example_path = Path(__file__).parents[1] / "config" / "seasonal_events.example.json"
+    settings = json.loads(example_path.read_text(encoding="utf-8"))
+    if sightings is not None:
+        settings["sightings"].update(sightings)
+    config_path = tmp_path / "seasonal.json"
+    config_path.write_text(json.dumps(settings), encoding="utf-8")
+    return load_seasonal_config(
+        {
+            "BOT_SEASONAL_CONFIG": str(config_path),
+            "BOT_TIMEZONE": "Asia/Karachi",
+            "BOT_EVENT_OVERRIDE": override,
+        }
+    )
+
+
+def seasonal_event(sender_id: str = "sender-1") -> IncomingMessageEvent:
+    return IncomingMessageEvent(
+        session_id=f"ig:{sender_id}",
+        sender_id=sender_id,
+        message_id=f"message-{sender_id}",
+        kind="text",
+        text="hello",
+    )
 
 
 def test_fastapi_cli_entrypoint_is_available() -> None:
@@ -487,7 +526,9 @@ def test_reply_handlers_provide_fallbacks_and_optional_tts() -> None:
 
 def test_live_handlers_use_safe_fallbacks_when_keys_are_missing() -> None:
     async def scenario() -> None:
-        text_handler, voice_handler = create_live_handlers({})
+        text_handler, voice_handler = create_live_handlers(
+            {"BOT_EVENT_OVERRIDE": "none"}
+        )
         text_event = IncomingMessageEvent(
             session_id="ig:sender-1",
             sender_id="sender-1",
@@ -506,6 +547,106 @@ def test_live_handlers_use_safe_fallbacks_when_keys_are_missing() -> None:
         assert await MetaGraphDMClient("").send_text("sender-1", "reply") is False
 
     asyncio.run(scenario())
+
+
+def test_new_year_seasonal_greeting_triggers_during_configured_window(
+    tmp_path: Path,
+) -> None:
+    config, override = seasonal_settings(tmp_path)
+    new_year_eve = datetime(2026, 12, 31, 12, tzinfo=ZoneInfo("Asia/Karachi"))
+
+    async def normal_reply(
+        _event: IncomingMessageEvent,
+        _history: Sequence[ConversationMessage],
+    ) -> str:
+        return "normal reply"
+
+    handler = create_seasonal_reply_handler(
+        normal_reply,
+        config,
+        override,
+        clock=lambda: new_year_eve,
+    )
+    reply = asyncio.run(handler(seasonal_event(), ()))
+
+    assert reply == (
+        "Main Noman ka assistant hoon — Noman abhi busy hain, "
+        "unki taraf se Happy New Year!"
+    )
+
+
+def test_manual_ramadan_override_switches_event_without_sighting_date(
+    tmp_path: Path,
+) -> None:
+    config, override = seasonal_settings(tmp_path, override="ramadan_mubarak")
+
+    async def normal_reply(
+        _event: IncomingMessageEvent,
+        _history: Sequence[ConversationMessage],
+    ) -> str:
+        return "normal reply"
+
+    handler = create_seasonal_reply_handler(
+        normal_reply,
+        config,
+        override,
+        clock=lambda: datetime(2026, 7, 1, tzinfo=ZoneInfo("Asia/Karachi")),
+    )
+    reply = asyncio.run(handler(seasonal_event(), ()))
+
+    assert reply == (
+        "Main Noman ka assistant hoon — Noman abhi busy hain, "
+        "unki taraf se Ramadan Mubarak!"
+    )
+
+
+def test_higher_priority_event_wins_overlapping_windows(tmp_path: Path) -> None:
+    config, override = seasonal_settings(
+        tmp_path,
+        sightings={"ramadan_start_date": "2026-12-31"},
+    )
+    event = select_active_event(
+        config,
+        override=override,
+        now=datetime(2026, 12, 31, tzinfo=ZoneInfo("Asia/Karachi")),
+    )
+
+    assert event is not None
+    assert event.name == "ramadan_mubarak"
+
+
+def test_seasonal_greeting_is_limited_per_sender_and_event(tmp_path: Path) -> None:
+    config, override = seasonal_settings(tmp_path, override="new_year")
+    guard = SeasonalGreetingGuard()
+    normal_replies: list[str] = []
+
+    async def normal_reply(
+        event: IncomingMessageEvent,
+        _history: Sequence[ConversationMessage],
+    ) -> str:
+        normal_replies.append(event.sender_id)
+        return "normal reply"
+
+    handler = create_seasonal_reply_handler(
+        normal_reply,
+        config,
+        override,
+        guard=guard,
+        clock=lambda: datetime(2026, 7, 1, tzinfo=ZoneInfo("Asia/Karachi")),
+    )
+
+    async def scenario() -> tuple[str | HandlerReply, str | HandlerReply]:
+        first = await handler(seasonal_event("sender-1"), ())
+        repeat = await handler(seasonal_event("sender-1"), ())
+        other_sender = await handler(seasonal_event("sender-2"), ())
+        assert other_sender.startswith("Main Noman")
+        return first, repeat
+
+    first, repeat = asyncio.run(scenario())
+
+    assert isinstance(first, str) and first.endswith("Happy New Year!")
+    assert repeat == "normal reply"
+    assert normal_replies == ["sender-1"]
 
 
 def test_gemini_and_meta_clients_use_expected_api_requests() -> None:

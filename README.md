@@ -29,6 +29,30 @@ Copy `config/dm_profiles.example.json` to the ignored
 `config/dm_profiles.local.json`, then map numeric sender IDs to `friend`,
 `bestie`, or `gf` under its `senders` object. Unknown senders use `default`.
 
+## Seasonal greetings
+
+The bot loads seasonal event definitions from `config/seasonal_events.example.json`.
+Set `BOT_TIMEZONE=Asia/Karachi` to evaluate calendar dates in the configured
+timezone and `BOT_SEASONAL_CONFIG=config/seasonal_events.example.json` to select
+the configuration file. To customize it locally, copy the example to the
+git-ignored `config/seasonal_events.local.json` and set
+`BOT_SEASONAL_CONFIG=config/seasonal_events.local.json`. Neither config file
+contains credentials.
+
+Fixed calendar events use `fixed_date` and an inclusive `active_window`; the
+example New Year greeting runs from Dec 31 through Jan 2 and is sent only once
+per sender per event. Moon-dependent events support optional
+`approximate_windows` (disabled by default via
+`approximate_windows_enabled: false`) and manual `sightings` dates. For example,
+set `"ramadan_start_date": "YYYY-MM-DD"` in the local config when the moon is
+sighted; the configured Ramadan duration then applies. Eid sighting dates can
+be supplied the same way. To immediately select a manually confirmed event,
+set `BOT_EVENT_OVERRIDE=ramadan_mubarak`; use `auto` to return to date/priority
+selection or `none` to disable seasonal greetings. Higher `priority` wins when
+active windows overlap. A sender who already received that event's seasonal
+line receives the normal handler reply on subsequent DMs. Existing role tones
+and the four-reel burst replies continue to take precedence as before.
+
 The default handlers do not send outbound DMs unless `IG_ACCESS_TOKEN` is set.
 With a configured token, generated or fallback text replies are sent to the
 Instagram-scoped sender ID through the Meta Graph `/me/messages` endpoint.
