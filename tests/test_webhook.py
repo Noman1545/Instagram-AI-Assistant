@@ -3,12 +3,16 @@ import hashlib
 import hmac
 import json
 from collections.abc import Sequence
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import httpx
 import pytest
 
 from app.handlers import (
     DEFAULT_REPLY,
+    FALLBACK_REPLY,
+    SYSTEM_PROMPT,
     ElevenLabsVoice,
     GeminiCompletion,
     MetaGraphDMClient,
@@ -16,7 +20,11 @@ from app.handlers import (
     create_text_reply_handler,
     create_voice_reply_handler,
 )
-from app.ig_webhook import IncomingMessageEvent, create_app
+from app.ig_webhook import IncomingMessageEvent
+from app.ig_webhook import app as webhook_app
+from app.ig_webhook import create_app
+from app.profiles import SenderProfileResolver
+from app.reel_bursts import InMemoryReelBurstCounter, REEL_BURST_REPLIES
 from app.router import (
     ConversationMessage,
     EventRouter,
@@ -26,6 +34,10 @@ from app.router import (
 )
 
 APP_SECRET = "test-app-secret"
+
+
+def test_fastapi_cli_entrypoint_is_available() -> None:
+    assert webhook_app.title == "FastAPI"
 
 
 def signed_headers(body: bytes) -> dict[str, str]:
@@ -182,6 +194,188 @@ def test_signed_webhook_dispatches_all_kinds_and_deduplicates(
     asyncio.run(scenario())
 
 
+def test_reel_burst_replies_once_rotates_and_obeys_cooldown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("IG_APP_SECRET", APP_SECRET)
+    memory = InMemoryConversationMemory()
+    idempotency = InMemoryMessageIdempotencyStore()
+    clock = [datetime(2026, 12, 31, tzinfo=UTC)]
+    burst_counter = InMemoryReelBurstCounter(clock=lambda: clock[0])
+    sent_replies: list[str] = []
+    gemini_calls = 0
+
+    async def completion(
+        prompt: str,
+        history: Sequence[ConversationMessage],
+        *,
+        system_instruction: str,
+    ) -> str:
+        nonlocal gemini_calls
+        assert prompt
+        assert not history
+        assert system_instruction
+        gemini_calls += 1
+        return "ordinary reply"
+
+    async def send_burst_reply(sender_id: str, text: str) -> bool:
+        assert sender_id == "123456789"
+        sent_replies.append(text)
+        return True
+
+    text_handler = create_text_reply_handler(completion)
+
+    async def voice_handler(
+        event: IncomingMessageEvent,
+        history: Sequence[ConversationMessage],
+    ) -> str:
+        assert event.kind == "audio"
+        assert not history
+        return "voice reply"
+
+    router = EventRouter(
+        text_handler=text_handler,
+        voice_handler=voice_handler,
+        memory=memory,
+        idempotency_store=idempotency,
+        reel_burst_counter=burst_counter,
+        burst_reply_sender=send_burst_reply,
+    )
+    app = create_app(
+        router=router,
+        profile_resolver=SenderProfileResolver({"123456789": "friend"}),
+    )
+
+    def burst_payload(prefix: str) -> bytes:
+        messages = [
+            {
+                "sender": {"id": "123456789"},
+                "message": {
+                    "mid": f"{prefix}-{index}",
+                    "attachments": [{"type": "video"}],
+                },
+            }
+            for index in range(4)
+        ]
+        return json.dumps(
+            {"entry": [{"messaging": messages}]},
+            separators=(",", ":"),
+        ).encode()
+
+    async def post_payload(client: httpx.AsyncClient, body: bytes) -> dict[str, object]:
+        response = await client.post(
+            "/webhook/instagram",
+            content=body,
+            headers=signed_headers(body),
+        )
+        assert response.status_code == 200
+        return response.json()
+
+    async def scenario() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url="http://testserver",
+        ) as client:
+            first_body = burst_payload("first")
+            first = await post_payload(client, first_body)
+            duplicate = await post_payload(client, first_body)
+
+            clock[0] += timedelta(seconds=61)
+            second = await post_payload(client, burst_payload("second"))
+
+            clock[0] += timedelta(seconds=1)
+            cooldown = await post_payload(client, burst_payload("cooldown"))
+
+        assert first["results"] == {
+            "processed": 1,
+            "duplicate": 0,
+            "unsupported": 3,
+        }
+        assert duplicate["results"] == {
+            "processed": 0,
+            "duplicate": 4,
+            "unsupported": 0,
+        }
+        assert second["results"]["processed"] == 1
+        assert cooldown["results"] == {
+            "processed": 0,
+            "duplicate": 0,
+            "unsupported": 4,
+        }
+        assert len(sent_replies) == 2
+        assert sent_replies[0] == REEL_BURST_REPLIES["friend"][0]
+        assert sent_replies[1] == REEL_BURST_REPLIES["friend"][1]
+        assert gemini_calls == 0
+        history = await memory.load_history("ig:123456789")
+        assert len(history) == 4
+        assert all(message.profile_role == "friend" for message in history)
+
+    asyncio.run(scenario())
+
+
+def test_failed_burst_send_releases_claim_and_restores_burst_decision() -> None:
+    memory = InMemoryConversationMemory()
+    idempotency = InMemoryMessageIdempotencyStore()
+    burst_counter = InMemoryReelBurstCounter()
+    send_attempts: list[str] = []
+    should_fail = [True]
+
+    async def unused_handler(
+        _event: IncomingMessageEvent,
+        _history: Sequence[ConversationMessage],
+    ) -> str:
+        assert _event.burst_candidate
+        assert not _history
+        raise AssertionError("Reel burst should bypass regular handlers")
+
+    async def send_burst_reply(_sender_id: str, text: str) -> bool:
+        assert _sender_id == "123456789"
+        send_attempts.append(text)
+        if should_fail[0]:
+            raise RuntimeError("simulated outbound failure")
+        return True
+
+    router = EventRouter(
+        text_handler=unused_handler,
+        voice_handler=unused_handler,
+        memory=memory,
+        idempotency_store=idempotency,
+        reel_burst_counter=burst_counter,
+        burst_reply_sender=send_burst_reply,
+    )
+
+    async def scenario() -> None:
+        burst_events = [
+            IncomingMessageEvent(
+                session_id="ig:123456789",
+                sender_id="123456789",
+                message_id=f"failure-{index}",
+                kind="unsupported",
+                profile_role="friend",
+                burst_candidate=True,
+            )
+            for index in range(4)
+        ]
+        for event in burst_events[:3]:
+            assert (await router.handle_event(event)).status == "unsupported"
+
+        with pytest.raises(RuntimeError, match="simulated outbound failure"):
+            await router.handle_event(burst_events[3])
+        assert await memory.load_history("ig:123456789") == ()
+
+        should_fail[0] = False
+        retry = await router.handle_event(burst_events[3])
+        assert retry.status == "processed"
+        assert len(send_attempts) == 2
+        assert send_attempts[0] == send_attempts[1]
+        history = await memory.load_history("ig:123456789")
+        assert len(history) == 2
+        assert all(item.profile_role == "friend" for item in history)
+
+    asyncio.run(scenario())
+
+
 def test_handler_failure_releases_claim_without_saving_history() -> None:
     async def scenario() -> None:
         memory = InMemoryConversationMemory()
@@ -241,9 +435,12 @@ def test_reply_handlers_provide_fallbacks_and_optional_tts() -> None:
         async def failed_completion(
             _prompt: str,
             _messages: Sequence[ConversationMessage],
+            *,
+            system_instruction: str,
         ) -> str:
             assert _prompt == "hello"
             assert _messages == ()
+            assert "Roman Urdu" in system_instruction
             raise RuntimeError("LLM unavailable")
 
         text_handler = create_text_reply_handler(failed_completion, fallback="fallback")
@@ -265,9 +462,12 @@ def test_reply_handlers_provide_fallbacks_and_optional_tts() -> None:
         async def completion(
             _prompt: str,
             _messages: Sequence[ConversationMessage],
+            *,
+            system_instruction: str,
         ) -> str:
             assert _prompt == "transcribed question"
             assert _messages == ()
+            assert "Roman Urdu" in system_instruction
             return "voice answer"
 
         async def text_to_speech(_text: str) -> bytes:
@@ -316,6 +516,11 @@ def test_gemini_and_meta_clients_use_expected_api_requests() -> None:
             calls.append(request)
             if request.url.host == "generativelanguage.googleapis.com":
                 assert request.headers["x-goog-api-key"] == "gemini-test"
+                request_body = json.loads(request.content)
+                system_instruction = request_body["systemInstruction"]["parts"][0][
+                    "text"
+                ]
+                assert system_instruction == SYSTEM_PROMPT
                 return httpx.Response(
                     200,
                     json={
@@ -344,6 +549,157 @@ def test_gemini_and_meta_clients_use_expected_api_requests() -> None:
         assert len(calls) == 2
 
     asyncio.run(scenario())
+
+
+def test_profiles_are_resolved_in_webhook_and_saved_to_conversation_history(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("IG_APP_SECRET", APP_SECRET)
+    memory = InMemoryConversationMemory()
+    idempotency = InMemoryMessageIdempotencyStore()
+    seen_roles: list[str] = []
+
+    async def completion(
+        prompt: str,
+        history: Sequence[ConversationMessage],
+        *,
+        system_instruction: str,
+    ) -> str:
+        assert history == ()
+        assert "Roman Urdu" in system_instruction
+        if "sweet" in system_instruction:
+            seen_roles.append("gf")
+        else:
+            seen_roles.append("default")
+        return f"reply to {prompt}"
+
+    text_handler = create_text_reply_handler(completion)
+
+    async def voice_handler(
+        event: IncomingMessageEvent,
+        history: Sequence[ConversationMessage],
+    ) -> str:
+        assert event.profile_role == "default"
+        assert history == ()
+        return await text_handler(event, history)
+
+    router = EventRouter(
+        text_handler=text_handler,
+        voice_handler=voice_handler,
+        memory=memory,
+        idempotency_store=idempotency,
+    )
+    profiles = SenderProfileResolver({"123456789": "gf"})
+    app = create_app(router=router, profile_resolver=profiles)
+    body = json.dumps(
+        {
+            "entry": [
+                {
+                    "messaging": [
+                        {
+                            "sender": {"id": "123456789"},
+                            "message": {"mid": "mapped-1", "text": "Hi"},
+                        },
+                        {
+                            "sender": {"id": "987654321"},
+                            "message": {"mid": "unknown-1", "text": "Hello"},
+                        },
+                    ]
+                }
+            ]
+        },
+        separators=(",", ":"),
+    ).encode()
+
+    async def scenario() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url="http://testserver",
+        ) as client:
+            response = await client.post(
+                "/webhook/instagram",
+                content=body,
+                headers=signed_headers(body),
+            )
+        assert response.status_code == 200
+        assert response.json()["results"]["processed"] == 2
+        assert seen_roles == ["gf", "default"]
+        mapped = await memory.load_history("ig:123456789")
+        unknown = await memory.load_history("ig:987654321")
+        assert tuple(message.profile_role for message in mapped) == ("gf", "gf")
+        assert tuple(message.profile_role for message in unknown) == (
+            "default",
+            "default",
+        )
+
+    asyncio.run(scenario())
+
+
+def test_gemini_rate_limit_uses_fallback_reply() -> None:
+    async def scenario() -> None:
+        async def rate_limited(_request: httpx.Request) -> httpx.Response:
+            assert _request.url.host == "generativelanguage.googleapis.com"
+            assert _request.url.path.endswith(":generateContent")
+            return httpx.Response(429, json={"error": {"message": "rate limited"}})
+
+        completion = GeminiCompletion(
+            "test-key",
+            transport=httpx.MockTransport(rate_limited),
+        )
+        handler = create_text_reply_handler(completion)
+        event = IncomingMessageEvent(
+            session_id="ig:123456789",
+            sender_id="123456789",
+            message_id="rate-limited-1",
+            kind="text",
+            text="Can you help?",
+        )
+        assert await handler(event, ()) == FALLBACK_REPLY
+
+    asyncio.run(scenario())
+
+
+def test_gemini_timeout_uses_fallback_reply() -> None:
+    async def scenario() -> None:
+        async def timed_out(request: httpx.Request) -> httpx.Response:
+            raise httpx.ReadTimeout("Gemini request timed out", request=request)
+
+        completion = GeminiCompletion(
+            "test-key",
+            transport=httpx.MockTransport(timed_out),
+        )
+        handler = create_text_reply_handler(completion)
+        event = IncomingMessageEvent(
+            session_id="ig:123456789",
+            sender_id="123456789",
+            message_id="timeout-1",
+            kind="text",
+            text="Can you help?",
+        )
+        assert await handler(event, ()) == FALLBACK_REPLY
+
+    asyncio.run(scenario())
+
+
+def test_profile_file_accepts_roles_and_rejects_non_numeric_senders(
+    tmp_path: Path,
+) -> None:
+    profile_file = tmp_path / "dm_profiles.local.json"
+    profile_file.write_text(
+        '{"senders": {"123456789": "bestie"}}',
+        encoding="utf-8",
+    )
+    resolver = SenderProfileResolver.from_file(profile_file)
+    assert resolver.resolve("123456789").role == "bestie"
+    assert resolver.resolve("999999999").role == "default"
+
+    profile_file.write_text(
+        '{"senders": {"not-an-id": "gf"}}',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="digits only"):
+        SenderProfileResolver.from_file(profile_file)
 
 
 def test_elevenlabs_voice_transcribes_and_synthesizes_with_configured_key() -> None:

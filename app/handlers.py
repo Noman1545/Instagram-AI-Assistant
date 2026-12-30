@@ -6,19 +6,29 @@ import logging
 import os
 import re
 from collections.abc import Mapping, Sequence
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 from urllib.parse import urlsplit
 
 import httpx
 
-from app.ig_webhook import IncomingMessageEvent
+from app.profiles import PROFILE_TONES
 from app.router import ConversationMessage, HandlerReply, ReplyHandler
+
+if TYPE_CHECKING:
+    from app.ig_webhook import IncomingMessageEvent
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_REPLY = "I could not process that message right now. Please try again."
+FALLBACK_REPLY = "I couldn't reply just now. Please try again in a little while."
+DEFAULT_REPLY = FALLBACK_REPLY
 DEFAULT_GRAPH_VERSION = "v22.0"
 DEFAULT_GEMINI_MODEL = "gemini-2.0-flash"
+SYSTEM_PROMPT = (
+    "You are Noman's Instagram DM assistant: reply briefly in a witty, warm mix "
+    "of Roman Urdu and English, always kind and never rude, toxic, or offensive.\n"
+    "For serious, urgent, or unclear DMs, skip jokes and answer directly, "
+    "helpfully, and calmly."
+)
 MAX_AUDIO_BYTES = 25 * 1024 * 1024
 TRUSTED_AUDIO_HOSTS = ("cdninstagram.com", "fbcdn.net", "fbsbx.com")
 
@@ -28,6 +38,8 @@ class TextCompletion(Protocol):
         self,
         prompt: str,
         history: Sequence[ConversationMessage],
+        *,
+        system_instruction: str,
     ) -> str: ...
 
 
@@ -63,6 +75,8 @@ class GeminiCompletion:
         self,
         prompt: str,
         history: Sequence[ConversationMessage],
+        *,
+        system_instruction: str = SYSTEM_PROMPT,
     ) -> str:
         contents = [
             {
@@ -80,7 +94,12 @@ class GeminiCompletion:
                 "https://generativelanguage.googleapis.com/v1beta/"
                 f"models/{self._model}:generateContent",
                 headers={"x-goog-api-key": self._api_key},
-                json={"contents": contents},
+                json={
+                    "systemInstruction": {
+                        "parts": [{"text": system_instruction}]
+                    },
+                    "contents": contents,
+                },
             )
             response.raise_for_status()
             payload = response.json()
@@ -228,7 +247,11 @@ def create_text_reply_handler(
         if completion is None or event.text is None or not event.text.strip():
             return fallback
         try:
-            reply = await completion(event.text, history)
+            reply = await completion(
+                event.text,
+                history,
+                system_instruction=_system_instruction(event),
+            )
         except Exception:
             logger.exception("Text reply generation failed")
             return fallback
@@ -256,7 +279,11 @@ def create_voice_reply_handler(
             transcript = await speech_to_text(event)
             if not transcript or not transcript.strip():
                 return fallback
-            reply = await completion(transcript, history)
+            reply = await completion(
+                transcript,
+                history,
+                system_instruction=_system_instruction(event),
+            )
             if not reply or not reply.strip():
                 return fallback
             if text_to_speech is None:
@@ -326,6 +353,21 @@ def create_live_handlers(
     return text_handler, voice_handler
 
 
+def create_live_burst_sender(
+    environment: Mapping[str, str] | None = None,
+) -> MessageSender | None:
+    """Create an optional Meta sender for rotating burst replies."""
+    env = os.environ if environment is None else environment
+    access_token = env.get("IG_ACCESS_TOKEN", "").strip()
+    graph_version = env.get("IG_GRAPH_VERSION", DEFAULT_GRAPH_VERSION).strip()
+    if not access_token:
+        return None
+    return MetaGraphDMClient(
+        access_token,
+        graph_version=graph_version or DEFAULT_GRAPH_VERSION,
+    ).send_text
+
+
 def _is_trusted_audio_url(url: str) -> bool:
     parsed = urlsplit(url)
     if parsed.scheme != "https" or parsed.hostname is None:
@@ -335,3 +377,8 @@ def _is_trusted_audio_url(url: str) -> bool:
         hostname == domain or hostname.endswith(f".{domain}")
         for domain in TRUSTED_AUDIO_HOSTS
     )
+
+
+def _system_instruction(event: IncomingMessageEvent) -> str:
+    tone = event.tone_instruction or PROFILE_TONES[event.profile_role]
+    return f"{SYSTEM_PROMPT}\n{tone}"

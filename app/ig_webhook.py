@@ -3,16 +3,26 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import os
-from collections.abc import Mapping
+from collections.abc import AsyncGenerator, Mapping
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from dataclasses import replace as dataclass_replace
+from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol
 
+from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import PlainTextResponse
 
+from app.profiles import ProfileRole, SenderProfile, SenderProfileResolver
+
 if TYPE_CHECKING:
     from app.router import HandleResult
+
+load_dotenv(override=False)
+logger = logging.getLogger(__name__)
 
 EventKind = Literal["text", "audio", "unsupported"]
 
@@ -25,26 +35,46 @@ class IncomingMessageEvent:
     kind: EventKind
     text: str | None = None
     audio_url: str | None = None
+    profile_role: ProfileRole = "default"
+    tone_instruction: str | None = None
+    burst_candidate: bool = False
 
 
 class EventDispatcher(Protocol):
     async def handle_event(self, event: IncomingMessageEvent) -> HandleResult: ...
 
 
+class ProfileResolver(Protocol):
+    def resolve(self, sender_id: str) -> SenderProfile: ...
+
+
 def _verify_token() -> str:
-    return os.getenv("IG_VERIFY_TOKEN", "change-me")
+    return _clean_env_value("IG_VERIFY_TOKEN")
 
 
 def _app_secret() -> bytes:
-    return os.getenv("IG_APP_SECRET", "change-me").encode("utf-8")
+    return _clean_env_value("IG_APP_SECRET").encode("utf-8")
+
+
+def _clean_env_value(name: str) -> str:
+    value = os.getenv(name, "").strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+        return value[1:-1].strip()
+    return value
 
 
 def verify_signature(raw_body: bytes, signature_header: str | None) -> None:
     """Validate Meta HMAC-SHA256 signature against raw request bytes."""
+    app_secret = _app_secret()
+    if not app_secret:
+        raise HTTPException(
+            status_code=503,
+            detail="Webhook signature validation is not configured",
+        )
     if not signature_header or not signature_header.startswith("sha256="):
         raise HTTPException(status_code=401, detail="Missing webhook signature")
 
-    expected = hmac.new(_app_secret(), raw_body, hashlib.sha256).hexdigest()
+    expected = hmac.new(app_secret, raw_body, hashlib.sha256).hexdigest()
     received = signature_header.removeprefix("sha256=")
     if not hmac.compare_digest(expected, received):
         raise HTTPException(status_code=401, detail="Invalid webhook signature")
@@ -83,6 +113,14 @@ def extract_message_events(
 
             session_id = f"ig:{sender_id}"
             text = message.get("text")
+            attachments = message.get("attachments")
+            has_burst_attachment = isinstance(attachments, list) and any(
+                isinstance(attachment, Mapping)
+                and attachment.get("type") != "audio"
+                for attachment in attachments
+            )
+            shared_content = message.get("is_share") is True or "share" in message
+            burst_candidate = has_burst_attachment or shared_content
             if isinstance(text, str):
                 events.append(
                     IncomingMessageEvent(
@@ -91,13 +129,19 @@ def extract_message_events(
                         message_id=message_id,
                         kind="text",
                         text=text,
+                        burst_candidate=burst_candidate,
                     )
                 )
             else:
-                attachments = message.get("attachments")
-                if not isinstance(attachments, list) or not attachments:
+                if (
+                    not isinstance(attachments, list) or not attachments
+                ) and not shared_content:
                     continue
-                first_attachment = attachments[0]
+                first_attachment = (
+                    attachments[0]
+                    if isinstance(attachments, list) and attachments
+                    else None
+                )
                 attachment_type = (
                     first_attachment.get("type")
                     if isinstance(first_attachment, Mapping)
@@ -124,27 +168,77 @@ def extract_message_events(
                             else "unsupported"
                         ),
                         audio_url=audio_url if isinstance(audio_url, str) else None,
+                        burst_candidate=burst_candidate,
                     )
                 )
     return events
 
 
-def create_app(router: EventDispatcher | None = None) -> FastAPI:
+def create_app(
+    router: EventDispatcher | None = None,
+    profile_resolver: ProfileResolver | None = None,
+) -> FastAPI:
     """Create the app with an overridable dispatcher.
 
     Pass an EventRouter backed by PostgreSQL stores to use persistent state.
     """
+    if profile_resolver is None:
+        profile_path = Path(
+            _clean_env_value("DM_PROFILES_PATH")
+            or "config/dm_profiles.local.json"
+        )
+        profile_resolver = SenderProfileResolver.from_file(profile_path)
+
+    missing_configuration = [
+        name
+        for name in ("IG_VERIFY_TOKEN", "IG_APP_SECRET")
+        if not _clean_env_value(name)
+    ]
+    if missing_configuration:
+        logger.warning(
+            "Webhook configuration is incomplete; configure %s",
+            ", ".join(missing_configuration),
+        )
+
+    database_url = _clean_env_value("DATABASE_URL")
+    initialize_database = router is None and bool(database_url)
     if router is None:
-        from app.handlers import create_live_handlers
+        from app.handlers import create_live_burst_sender, create_live_handlers
         from app.router import EventRouter
 
         text_handler, voice_handler = create_live_handlers()
-        router = EventRouter(
-            text_handler=text_handler,
-            voice_handler=voice_handler,
-        )
+        burst_reply_sender = create_live_burst_sender()
+        if database_url:
+            from app.postgres_stores import (
+                PostgresConversationMemory,
+                PostgresIdempotencyStore,
+                PostgresReelBurstCounter,
+            )
 
-    app = FastAPI()
+            router = EventRouter(
+                text_handler=text_handler,
+                voice_handler=voice_handler,
+                memory=PostgresConversationMemory(database_url),
+                idempotency_store=PostgresIdempotencyStore(database_url),
+                reel_burst_counter=PostgresReelBurstCounter(database_url),
+                burst_reply_sender=burst_reply_sender,
+            )
+        else:
+            router = EventRouter(
+                text_handler=text_handler,
+                voice_handler=voice_handler,
+                burst_reply_sender=burst_reply_sender,
+            )
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncGenerator[None]:
+        if initialize_database:
+            from app.postgres_stores import initialize_postgres_tables
+
+            await initialize_postgres_tables(database_url)
+        yield
+
+    app = FastAPI(lifespan=lifespan)
     app.state.router = router
 
     @app.get("/webhook/instagram", response_class=PlainTextResponse)
@@ -153,11 +247,17 @@ def create_app(router: EventDispatcher | None = None) -> FastAPI:
         verify_token: str | None = Query(default=None, alias="hub.verify_token"),
         challenge: str | None = Query(default=None, alias="hub.challenge"),
     ) -> PlainTextResponse:
+        expected_token = _verify_token()
+        if not expected_token:
+            raise HTTPException(
+                status_code=503,
+                detail="Webhook verification is not configured",
+            )
         if (
             mode != "subscribe"
             or verify_token is None
             or challenge is None
-            or not hmac.compare_digest(verify_token, _verify_token())
+            or not hmac.compare_digest(verify_token, expected_token)
         ):
             raise HTTPException(status_code=403, detail="Webhook verification failed")
         return PlainTextResponse(challenge)
@@ -183,6 +283,12 @@ def create_app(router: EventDispatcher | None = None) -> FastAPI:
         counts = {"processed": 0, "duplicate": 0, "unsupported": 0}
         event_router: EventDispatcher = request.app.state.router
         for event in events:
+            profile = profile_resolver.resolve(event.sender_id)
+            event = dataclass_replace(
+                event,
+                profile_role=profile.role,
+                tone_instruction=profile.tone_instruction,
+            )
             result = await event_router.handle_event(event)
             counts[result.status] += 1
         return {
@@ -192,3 +298,6 @@ def create_app(router: EventDispatcher | None = None) -> FastAPI:
         }
 
     return app
+
+
+app = create_app()
