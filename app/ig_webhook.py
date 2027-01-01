@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Literal, Protocol
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import PlainTextResponse
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.profiles import ProfileRole, SenderProfile, SenderProfileResolver
 
@@ -25,6 +26,26 @@ load_dotenv(override=False)
 logger = logging.getLogger(__name__)
 
 EventKind = Literal["text", "audio", "unsupported"]
+
+
+class RedactWebhookQueryStringMiddleware:
+    def __init__(self, app: ASGIApp) -> None:
+        self._app = app
+
+    async def __call__(
+        self,
+        scope: Scope,
+        receive: Receive,
+        send: Send,
+    ) -> None:
+        try:
+            await self._app(scope, receive, send)
+        finally:
+            if (
+                scope["type"] == "http"
+                and scope.get("path") == "/webhook/instagram"
+            ):
+                scope["query_string"] = b""
 
 
 @dataclass(frozen=True)
@@ -239,6 +260,7 @@ def create_app(
         yield
 
     app = FastAPI(lifespan=lifespan)
+    app.add_middleware(RedactWebhookQueryStringMiddleware)
     app.state.router = router
 
     @app.get("/webhook/instagram", response_class=PlainTextResponse)

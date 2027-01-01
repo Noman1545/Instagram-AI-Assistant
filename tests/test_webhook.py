@@ -12,6 +12,7 @@ import pytest
 
 from app.handlers import (
     DEFAULT_REPLY,
+    DEFAULT_GEMINI_MODEL,
     FALLBACK_REPLY,
     SYSTEM_PROMPT,
     ElevenLabsVoice,
@@ -22,9 +23,12 @@ from app.handlers import (
     create_text_reply_handler,
     create_voice_reply_handler,
 )
-from app.ig_webhook import IncomingMessageEvent
-from app.ig_webhook import app as webhook_app
-from app.ig_webhook import create_app
+from app.ig_webhook import (
+    IncomingMessageEvent,
+    RedactWebhookQueryStringMiddleware,
+    app as webhook_app,
+    create_app,
+)
 from app.profiles import SenderProfileResolver
 from app.reel_bursts import InMemoryReelBurstCounter, REEL_BURST_REPLIES
 from app.seasonal_events import (
@@ -40,6 +44,7 @@ from app.router import (
     InMemoryConversationMemory,
     InMemoryMessageIdempotencyStore,
 )
+from starlette.types import Message, Receive, Scope, Send
 
 APP_SECRET = "test-app-secret"
 
@@ -524,6 +529,67 @@ def test_reply_handlers_provide_fallbacks_and_optional_tts() -> None:
     asyncio.run(scenario())
 
 
+def test_text_reply_failure_logs_only_exception_type(caplog: pytest.LogCaptureFixture) -> None:
+    marker = "private-test-marker"
+
+    async def failed_completion(
+        _prompt: str,
+        _history: Sequence[ConversationMessage],
+        *,
+        system_instruction: str,
+    ) -> str:
+        del _prompt, _history, system_instruction
+        raise RuntimeError(marker)
+
+    handler = create_text_reply_handler(failed_completion)
+    event = IncomingMessageEvent(
+        session_id="ig:sender-1",
+        sender_id="sender-1",
+        message_id="failure-1",
+        kind="text",
+        text="hello",
+    )
+    assert asyncio.run(handler(event, ())) == FALLBACK_REPLY
+    assert "RuntimeError" in caplog.text
+    assert marker not in caplog.text
+
+
+def test_webhook_query_is_redacted_after_request() -> None:
+    query = b"hub.mode=subscribe&hub.verify_token=test-only-marker&hub.challenge=123"
+    scope: Scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": "/webhook/instagram",
+        "raw_path": b"/webhook/instagram",
+        "query_string": query,
+        "root_path": "",
+        "headers": [],
+        "client": ("127.0.0.1", 12345),
+        "server": ("testserver", 80),
+    }
+
+    async def app(
+        request_scope: Scope,
+        _receive: Receive,
+        _send: Send,
+    ) -> None:
+        del _receive, _send
+        assert request_scope["query_string"] == query
+
+    async def receive() -> Message:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(_message: Message) -> None:
+        del _message
+
+    middleware = RedactWebhookQueryStringMiddleware(app)
+    asyncio.run(middleware(scope, receive, send))
+    assert scope["query_string"] == b""
+
+
 def test_live_handlers_use_safe_fallbacks_when_keys_are_missing() -> None:
     async def scenario() -> None:
         text_handler, voice_handler = create_live_handlers(
@@ -671,6 +737,9 @@ def test_gemini_and_meta_clients_use_expected_api_requests() -> None:
             calls.append(request)
             if request.url.host == "generativelanguage.googleapis.com":
                 assert request.headers["x-goog-api-key"] == "gemini-test"
+                assert request.url.path.endswith(
+                    f"/models/{DEFAULT_GEMINI_MODEL}:generateContent"
+                )
                 request_body = json.loads(request.content)
                 system_instruction = request_body["systemInstruction"]["parts"][0][
                     "text"

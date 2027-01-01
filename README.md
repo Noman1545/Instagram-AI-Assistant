@@ -15,7 +15,9 @@ and optional Gemini, ElevenLabs, and Instagram Messaging integrations.
 2. Set `DATABASE_URL` to a PostgreSQL 18 database that already exists. The
    `DATABASE_URL` account must be able to create the application's two tables.
 3. Optional integrations stay in dry-run/fallback mode when their keys are blank:
-   `GEMINI_API_KEY`, `ELEVENLABS_API_KEY`, and `IG_ACCESS_TOKEN`. Set
+   `GEMINI_API_KEY`, `ELEVENLABS_API_KEY`, and `IG_ACCESS_TOKEN`. Gemini uses
+   `GEMINI_MODEL=gemini-3.6-flash` by default; override it with a model available
+   to your API key. Set
    `ELEVENLABS_VOICE_ID` to enable synthesized voice replies. Instagram outbound
    messaging needs a Meta Page access token with the required messaging access.
    Sender roles may be configured by numeric Instagram sender ID in the ignored
@@ -46,15 +48,24 @@ The webhook GET verification and POST handler are both mounted at
 `/webhook/instagram`. Start the local server from the repository root:
 
 ```powershell
-$env:IG_ACCESS_TOKEN = ''
-$env:BOT_EVENT_OVERRIDE = 'none'
-uv run --env-file .env uvicorn app.ig_webhook:app --host 127.0.0.1 --port 8000
+uv run --env-file .env python -c "import os,uvicorn; os.environ['IG_ACCESS_TOKEN']=''; os.environ['BOT_EVENT_OVERRIDE']='none'; uvicorn.run('app.ig_webhook:app', host='127.0.0.1', port=8000, access_log=False)"
 ```
 
-Blanking `IG_ACCESS_TOKEN` in this PowerShell process prevents test requests from
-sending real Instagram DMs; it does not edit `.env`. The app still uses the
-Gemini key and Neon `DATABASE_URL` from `.env`. `BOT_EVENT_OVERRIDE=none` makes
-the test use the normal reply handler instead of a seasonal greeting.
+This keeps the `.env` Instagram token out of the app process, disables
+seasonal greetings, and suppresses access logs. The app still uses the Gemini
+key and Neon `DATABASE_URL` from `.env`.
+
+To exercise a real Gemini reply without making a Meta request:
+
+```powershell
+$env:RUN_LIVE_GEMINI_TEST = '1'
+uv run --env-file .env pytest -q tests/test_live_gemini.py
+Remove-Item Env:RUN_LIVE_GEMINI_TEST
+```
+
+The test passes only for a non-fallback Gemini response and guards against
+calling the Meta sender. It is skipped in the normal test suite unless
+explicitly enabled.
 
 In another terminal, install `cloudflared` if needed (`winget install --id
 Cloudflare.cloudflared -e` on Windows), then start a temporary HTTPS tunnel:

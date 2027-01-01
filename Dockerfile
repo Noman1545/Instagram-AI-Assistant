@@ -20,4 +20,4 @@ COPY --chown=appuser:appuser . .
 USER appuser
 EXPOSE 7860
 
-CMD ["sh", "-c", "uvicorn app.ig_webhook:app --host 0.0.0.0 --port ${PORT:-7860}"]
+CMD ["sh", "-c", "uvicorn app.ig_webhook:app --host 0.0.0.0 --port ${PORT:-7860} --no-access-log"]

@@ -30,7 +30,7 @@ logger = logging.getLogger(__name__)
 FALLBACK_REPLY = "I couldn't reply just now. Please try again in a little while."
 DEFAULT_REPLY = FALLBACK_REPLY
 DEFAULT_GRAPH_VERSION = "v22.0"
-DEFAULT_GEMINI_MODEL = "gemini-2.0-flash"
+DEFAULT_GEMINI_MODEL = "gemini-3.6-flash"
 SYSTEM_PROMPT = (
     "You are Noman's Instagram DM assistant: reply briefly in a witty, warm mix "
     "of Roman Urdu and English, always kind and never rude, toxic, or offensive.\n"
@@ -260,8 +260,11 @@ def create_text_reply_handler(
                 history,
                 system_instruction=_system_instruction(event),
             )
-        except Exception:
-            logger.exception("Text reply generation failed")
+        except Exception as error:
+            logger.error(
+                "Text reply generation failed (%s)",
+                type(error).__name__,
+            )
             return fallback
         return reply if reply and reply.strip() else fallback
 
@@ -297,8 +300,11 @@ def create_voice_reply_handler(
             if text_to_speech is None:
                 return reply
             audio = await text_to_speech(reply)
-        except Exception:
-            logger.exception("Voice reply generation failed")
+        except Exception as error:
+            logger.error(
+                "Voice reply generation failed (%s)",
+                type(error).__name__,
+            )
             return fallback
         return HandlerReply(text=reply, audio=audio) if audio else reply
 
@@ -366,6 +372,7 @@ def create_live_handlers(
     """Build environment-configured handlers with no-network defaults."""
     env = os.environ if environment is None else environment
     gemini_key = env.get("GEMINI_API_KEY", "").strip()
+    gemini_model = env.get("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip()
     elevenlabs_key = env.get("ELEVENLABS_API_KEY", "").strip()
     access_token = env.get("IG_ACCESS_TOKEN", "").strip()
     graph_version = env.get("IG_GRAPH_VERSION", DEFAULT_GRAPH_VERSION).strip()
@@ -373,7 +380,11 @@ def create_live_handlers(
     seasonal_config, event_override = load_seasonal_config(env)
     seasonal_guard = SeasonalGreetingGuard()
 
-    completion = GeminiCompletion(gemini_key) if gemini_key else None
+    completion = (
+        GeminiCompletion(gemini_key, model=gemini_model or DEFAULT_GEMINI_MODEL)
+        if gemini_key
+        else None
+    )
     voice = ElevenLabsVoice(
         elevenlabs_key,
         voice_id=voice_id or None,
