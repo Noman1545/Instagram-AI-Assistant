@@ -203,12 +203,14 @@ class MetaGraphDMClient:
         access_token: str | None,
         *,
         graph_version: str = DEFAULT_GRAPH_VERSION,
+        ig_user_id: str | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         if not re.fullmatch(r"v\d+\.\d+", graph_version):
             raise ValueError("graph_version must look like v22.0")
         self._access_token = access_token.strip() if access_token else ""
         self._graph_version = graph_version
+        self._ig_user_id = ig_user_id.strip() if ig_user_id else ""
         self._transport = transport
 
     @property
@@ -230,12 +232,19 @@ class MetaGraphDMClient:
             timeout=20.0,
         ) as client:
             response = await client.post(
-                f"https://graph.facebook.com/{self._graph_version}/me/messages",
+                f"https://graph.instagram.com/{self._graph_version}/"
+                f"{self._ig_user_id or 'me'}/messages",
                 headers={"Authorization": f"Bearer {self._access_token}"},
                 json={
                     "recipient": {"id": recipient_id},
                     "message": {"text": text},
                 },
+            )
+            log_response = logger.error if response.is_error else logger.info
+            log_response(
+                "Instagram API response: status=%s body=%s",
+                response.status_code,
+                response.text.replace(self._access_token, "[REDACTED]"),
             )
             response.raise_for_status()
         return True
@@ -375,6 +384,7 @@ def create_live_handlers(
     gemini_model = env.get("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip()
     elevenlabs_key = env.get("ELEVENLABS_API_KEY", "").strip()
     access_token = env.get("IG_ACCESS_TOKEN", "").strip()
+    ig_user_id = env.get("IG_USER_ID", "").strip()
     graph_version = env.get("IG_GRAPH_VERSION", DEFAULT_GRAPH_VERSION).strip()
     voice_id = env.get("ELEVENLABS_VOICE_ID", "").strip()
     seasonal_config, event_override = load_seasonal_config(env)
@@ -392,6 +402,7 @@ def create_live_handlers(
     dm_client = MetaGraphDMClient(
         access_token,
         graph_version=graph_version or DEFAULT_GRAPH_VERSION,
+        ig_user_id=ig_user_id,
     )
     sender = dm_client.send_text if dm_client.enabled else None
 
@@ -426,12 +437,14 @@ def create_live_burst_sender(
     """Create an optional Meta sender for rotating burst replies."""
     env = os.environ if environment is None else environment
     access_token = env.get("IG_ACCESS_TOKEN", "").strip()
+    ig_user_id = env.get("IG_USER_ID", "").strip()
     graph_version = env.get("IG_GRAPH_VERSION", DEFAULT_GRAPH_VERSION).strip()
     if not access_token:
         return None
     return MetaGraphDMClient(
         access_token,
         graph_version=graph_version or DEFAULT_GRAPH_VERSION,
+        ig_user_id=ig_user_id,
     ).send_text
 
 

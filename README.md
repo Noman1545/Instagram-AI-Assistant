@@ -17,9 +17,11 @@ and optional Gemini, ElevenLabs, and Instagram Messaging integrations.
 3. Optional integrations stay in dry-run/fallback mode when their keys are blank:
    `GEMINI_API_KEY`, `ELEVENLABS_API_KEY`, and `IG_ACCESS_TOKEN`. Gemini uses
    `GEMINI_MODEL=gemini-3.6-flash` by default; override it with a model available
-   to your API key. Set
-   `ELEVENLABS_VOICE_ID` to enable synthesized voice replies. Instagram outbound
-   messaging needs a Meta Page access token with the required messaging access.
+   to your API key. Set `ELEVENLABS_VOICE_ID` to enable synthesized voice
+   replies. Instagram outbound messaging needs a token with the required
+   messaging access.
+   The client uses `https://graph.instagram.com/{version}/me/messages` by default;
+   set `IG_USER_ID` to use the explicit Instagram user ID endpoint instead.
    Sender roles may be configured by numeric Instagram sender ID in the ignored
    `config/dm_profiles.local.json`; start from `config/dm_profiles.example.json`.
 4. Start the local webhook app:

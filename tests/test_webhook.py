@@ -18,6 +18,7 @@ from app.handlers import (
     ElevenLabsVoice,
     GeminiCompletion,
     MetaGraphDMClient,
+    create_live_burst_sender,
     create_live_handlers,
     create_seasonal_reply_handler,
     create_text_reply_handler,
@@ -753,9 +754,7 @@ def test_gemini_and_meta_clients_use_expected_api_requests() -> None:
                         ]
                     },
                 )
-            assert request.url == (
-                "https://graph.facebook.com/v22.0/me/messages"
-            )
+            assert request.url == "https://graph.instagram.com/v22.0/me/messages"
             assert request.headers["authorization"] == "Bearer ig-test"
             assert request.read() == (
                 b'{"recipient":{"id":"recipient-1"},"message":{"text":"DM reply"}}'
@@ -773,6 +772,78 @@ def test_gemini_and_meta_clients_use_expected_api_requests() -> None:
         assert len(calls) == 2
 
     asyncio.run(scenario())
+
+
+def test_meta_client_uses_configured_ig_user_id_and_redacts_token_in_error_log(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def scenario() -> None:
+        async def handler(request: httpx.Request) -> httpx.Response:
+            assert request.url == (
+                "https://graph.instagram.com/v22.0/123456789/messages"
+            )
+            assert request.headers["authorization"] == "Bearer ig-test"
+            assert json.loads(request.content) == {
+                "recipient": {"id": "recipient-1"},
+                "message": {"text": "DM reply"},
+            }
+            return httpx.Response(
+                400,
+                text="Invalid token ig-test; check the request",
+            )
+
+        client = MetaGraphDMClient(
+            "ig-test",
+            ig_user_id="123456789",
+            transport=httpx.MockTransport(handler),
+        )
+        with pytest.raises(httpx.HTTPStatusError):
+            await client.send_text("recipient-1", "DM reply")
+
+    asyncio.run(scenario())
+
+    assert "status=400" in caplog.text
+    assert "Invalid token [REDACTED]" in caplog.text
+    assert "ig-test" not in caplog.text
+
+
+def test_live_senders_use_configured_ig_user_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sent_user_ids: list[str] = []
+
+    async def send_text(
+        client: MetaGraphDMClient,
+        _recipient_id: str,
+        _text: str,
+    ) -> bool:
+        sent_user_ids.append(client._ig_user_id)
+        return True
+
+    monkeypatch.setattr(MetaGraphDMClient, "send_text", send_text)
+    environment = {
+        "IG_ACCESS_TOKEN": "test-token",
+        "IG_USER_ID": "123456789",
+        "BOT_EVENT_OVERRIDE": "none",
+    }
+    text_handler, _ = create_live_handlers(environment)
+    burst_sender = create_live_burst_sender(environment)
+    assert burst_sender is not None
+    event = IncomingMessageEvent(
+        session_id="ig:123456789",
+        sender_id="123456789",
+        message_id="configured-ig-user-id",
+        kind="text",
+        text="hello",
+    )
+
+    async def scenario() -> None:
+        await text_handler(event, ())
+        await burst_sender("123456789", "burst reply")
+
+    asyncio.run(scenario())
+
+    assert sent_user_ids == ["123456789", "123456789"]
 
 
 def test_profiles_are_resolved_in_webhook_and_saved_to_conversation_history(
