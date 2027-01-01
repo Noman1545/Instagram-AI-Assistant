@@ -712,7 +712,6 @@ def test_gemini_http_failure_logs_status_and_model(
 
     assert asyncio.run(handler(event, ())) == FALLBACK_REPLY
     assert "exception_type=HTTPStatusError" in caplog.text
-    assert "status=503" in caplog.text
     assert "status_code=503" in caplog.text
     assert "model=gemini-test-model" in caplog.text
     assert (
@@ -726,6 +725,61 @@ def test_gemini_http_failure_logs_status_and_model(
         + "..."
     ) in caplog.text
     assert "x" * 700 not in caplog.text
+
+
+def test_gemini_empty_candidates_log_response_status_and_model(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def transport_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [],
+                "promptFeedback": {"blockReason": "SAFETY"},
+            },
+        )
+
+    completion = GeminiCompletion(
+        "test-key",
+        transport=httpx.MockTransport(transport_handler),
+    )
+    handler = create_text_reply_handler(
+        completion,
+        model=DEFAULT_GEMINI_MODEL,
+    )
+    event = IncomingMessageEvent(
+        session_id="ig:sender-1",
+        sender_id="sender-1",
+        message_id="gemini-empty",
+        kind="text",
+        text="hello",
+    )
+
+    assert asyncio.run(handler(event, ())) == FALLBACK_REPLY
+    assert "exception_type=GeminiResponseError" in caplog.text
+    assert "status_code=200" in caplog.text
+    assert f"model={DEFAULT_GEMINI_MODEL}" in caplog.text
+    assert "block_reason=SAFETY" in caplog.text
+
+
+def test_live_gemini_configuration_uses_expected_key_name_and_model(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO)
+    secret_key = "private-test-gemini-key"
+    create_live_handlers(
+        {
+            "GEMINI_API_KEY": secret_key,
+            "GEMINI_MODEL": "",
+            "BOT_EVENT_OVERRIDE": "none",
+        }
+    )
+
+    assert (
+        f"api_key_env=GEMINI_API_KEY set=True model={DEFAULT_GEMINI_MODEL}"
+        in caplog.text
+    )
+    assert secret_key not in caplog.text
 
 
 def test_duplicate_fallback_events_send_only_once() -> None:
@@ -805,7 +859,9 @@ def test_webhook_query_is_redacted_after_request() -> None:
     assert scope["query_string"] == b""
 
 
-def test_live_handlers_use_safe_fallbacks_when_keys_are_missing() -> None:
+def test_live_handlers_use_safe_fallbacks_when_keys_are_missing(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     async def scenario() -> None:
         text_handler, voice_handler = create_live_handlers(
             {"BOT_EVENT_OVERRIDE": "none"}
@@ -828,6 +884,10 @@ def test_live_handlers_use_safe_fallbacks_when_keys_are_missing() -> None:
         assert await MetaGraphDMClient("").send_text("sender-1", "reply") is False
 
     asyncio.run(scenario())
+    assert (
+        "Gemini disabled: api_key_env=GEMINI_API_KEY set=False; "
+        "fallback replies are active"
+    ) in caplog.text
 
 
 def test_new_year_greeting_is_jan1_only_and_preserves_normal_reply(

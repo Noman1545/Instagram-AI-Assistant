@@ -39,6 +39,7 @@ DEFAULT_REPLY = FALLBACK_REPLY
 DEFAULT_GRAPH_VERSION = "v22.0"
 DEFAULT_GEMINI_MODEL = "gemini-3.6-flash"
 IG_ACCESS_TOKEN_ENV_VAR = "IG_ACCESS_TOKEN"
+GEMINI_API_KEY_ENV_VAR = "GEMINI_API_KEY"
 SYSTEM_PROMPT = (
     "You are Noman's Instagram DM assistant: reply briefly in a witty, warm mix "
     "of Roman Urdu and English, always kind and never rude, toxic, or offensive.\n"
@@ -57,6 +58,12 @@ class TextCompletion(Protocol):
         *,
         system_instruction: str,
     ) -> str: ...
+
+
+class GeminiResponseError(RuntimeError):
+    def __init__(self, message: str, *, status_code: int) -> None:
+        super().__init__(message)
+        self.status_code = status_code
 
 
 class SpeechToText(Protocol):
@@ -118,22 +125,65 @@ class GeminiCompletion:
                 },
             )
             response.raise_for_status()
-            payload = response.json()
+            try:
+                payload = response.json()
+            except ValueError as error:
+                raise GeminiResponseError(
+                    "Gemini returned invalid JSON",
+                    status_code=response.status_code,
+                ) from error
 
+        if not isinstance(payload, Mapping):
+            raise GeminiResponseError(
+                "Gemini returned a non-object response",
+                status_code=response.status_code,
+            )
         candidates = payload.get("candidates")
         if not isinstance(candidates, list) or not candidates:
-            return ""
-        content = candidates[0].get("content")
+            feedback = payload.get("promptFeedback")
+            block_reason = (
+                feedback.get("blockReason")
+                if isinstance(feedback, Mapping)
+                else None
+            )
+            reason = (
+                f" (block_reason={block_reason})"
+                if isinstance(block_reason, str)
+                else ""
+            )
+            raise GeminiResponseError(
+                f"Gemini returned no candidates{reason}",
+                status_code=response.status_code,
+            )
+        candidate = candidates[0]
+        if not isinstance(candidate, Mapping):
+            raise GeminiResponseError(
+                "Gemini returned a malformed candidate",
+                status_code=response.status_code,
+            )
+        content = candidate.get("content")
         if not isinstance(content, Mapping):
-            return ""
+            raise GeminiResponseError(
+                "Gemini candidate did not contain content",
+                status_code=response.status_code,
+            )
         parts = content.get("parts")
         if not isinstance(parts, list):
-            return ""
-        return "".join(
+            raise GeminiResponseError(
+                "Gemini candidate did not contain text parts",
+                status_code=response.status_code,
+            )
+        reply = "".join(
             part["text"]
             for part in parts
             if isinstance(part, Mapping) and isinstance(part.get("text"), str)
         )
+        if not reply.strip():
+            raise GeminiResponseError(
+                "Gemini returned empty text content",
+                status_code=response.status_code,
+            )
+        return reply
 
 
 class ElevenLabsVoice:
@@ -351,22 +401,27 @@ def _log_reply_failure(
             sensitive_values,
         )
         logger.error(
-            "%s failed: exception_type=%s status=%s model=%s status_code=%s "
+            "%s failed: exception_type=%s status_code=%s model=%s "
             "request_url=%s response_body=%s",
             context,
             type(error).__name__,
             status_code,
             model or "unavailable",
-            status_code,
             request_url,
             response_body,
         )
         return
 
+    status_code = (
+        error.status_code
+        if isinstance(error, GeminiResponseError)
+        else "unavailable"
+    )
     logger.error(
-        "%s failed: exception_type=%s status=unavailable model=%s\n%s",
+        "%s failed: exception_type=%s status_code=%s model=%s\n%s",
         context,
         type(error).__name__,
+        status_code,
         model or "unavailable",
         _format_redacted_exception(error, sensitive_values),
     )
@@ -524,8 +579,22 @@ def create_live_handlers(
 ) -> tuple[ReplyHandler, ReplyHandler]:
     """Build environment-configured handlers with no-network defaults."""
     env = os.environ if environment is None else environment
-    gemini_key = env.get("GEMINI_API_KEY", "").strip()
-    gemini_model = env.get("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip()
+    gemini_key = env.get(GEMINI_API_KEY_ENV_VAR, "").strip()
+    gemini_model = (
+        env.get("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip()
+        or DEFAULT_GEMINI_MODEL
+    )
+    if gemini_key:
+        logger.info(
+            "Gemini configured: api_key_env=%s set=True model=%s",
+            GEMINI_API_KEY_ENV_VAR,
+            gemini_model,
+        )
+    else:
+        logger.warning(
+            "Gemini disabled: api_key_env=%s set=False; fallback replies are active",
+            GEMINI_API_KEY_ENV_VAR,
+        )
     elevenlabs_key = env.get("ELEVENLABS_API_KEY", "").strip()
     access_token = env.get(IG_ACCESS_TOKEN_ENV_VAR, "").strip()
     page_id = env.get("FACEBOOK_PAGE_ID", "").strip()
@@ -539,7 +608,7 @@ def create_live_handlers(
     seasonal_guard = SeasonalGreetingGuard()
 
     completion = (
-        GeminiCompletion(gemini_key, model=gemini_model or DEFAULT_GEMINI_MODEL)
+        GeminiCompletion(gemini_key, model=gemini_model)
         if gemini_key
         else None
     )
