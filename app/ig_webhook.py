@@ -12,11 +12,13 @@ from dataclasses import replace as dataclass_replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol
 
+import httpx
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import PlainTextResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from app.http_logging import format_http_status_error
 from app.profiles import ProfileRole, SenderProfile, SenderProfileResolver
 
 if TYPE_CHECKING:
@@ -315,12 +317,37 @@ def create_app(
                 result = await event_router.handle_event(event)
                 counts[result.status] += 1
             except Exception as error:
-                logger.error(
-                    "Instagram webhook event failed; acknowledging delivery: "
-                    "message_id=%s exception_type=%s",
-                    event.message_id,
-                    type(error).__name__,
+                message_id = (
+                    event.message_id
+                    if len(event.message_id) <= 32
+                    else "[REDACTED]"
                 )
+                if isinstance(error, httpx.HTTPStatusError):
+                    message_id_secret = (
+                        (event.message_id,)
+                        if len(event.message_id) > 32
+                        else ()
+                    )
+                    status_code, request_url, response_body = (
+                        format_http_status_error(error, message_id_secret)
+                    )
+                    logger.error(
+                        "Instagram webhook event failed; acknowledging delivery: "
+                        "message_id=%s exception_type=%s status_code=%s "
+                        "request_url=%s response_body=%s",
+                        message_id,
+                        type(error).__name__,
+                        status_code,
+                        request_url,
+                        response_body,
+                    )
+                else:
+                    logger.error(
+                        "Instagram webhook event failed; acknowledging delivery: "
+                        "message_id=%s exception_type=%s",
+                        message_id,
+                        type(error).__name__,
+                    )
                 counts["failed"] += 1
         return {
             "status": "ok",

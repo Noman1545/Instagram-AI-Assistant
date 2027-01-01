@@ -253,14 +253,28 @@ def test_webhook_acknowledges_event_failure_and_continues_batch(
 ) -> None:
     monkeypatch.setenv("IG_APP_SECRET", APP_SECRET)
     handled_ids: list[str] = []
+    long_message_id = f"m_{'a' * 80}"
 
     async def text_handler(
         event: IncomingMessageEvent,
         _history: Sequence[ConversationMessage],
     ) -> str:
         handled_ids.append(event.message_id)
-        if event.message_id == "fails":
-            raise RuntimeError("handler unavailable")
+        if event.message_id == long_message_id:
+            request = httpx.Request(
+                "POST",
+                "https://api.example.test/send?access_token=hidden-query-token",
+            )
+            response = httpx.Response(
+                502,
+                text=long_message_id + ("x" * 700),
+                request=request,
+            )
+            raise httpx.HTTPStatusError(
+                "upstream unavailable",
+                request=request,
+                response=response,
+            )
         return "reply"
 
     async def voice_handler(
@@ -281,7 +295,10 @@ def test_webhook_acknowledges_event_failure_and_continues_batch(
                 "messaging": [
                     {
                         "sender": {"id": "sender-1"},
-                        "message": {"mid": "fails", "text": "first"},
+                        "message": {
+                            "mid": long_message_id,
+                            "text": "first",
+                        },
                     },
                     {
                         "sender": {"id": "sender-2"},
@@ -318,9 +335,16 @@ def test_webhook_acknowledges_event_failure_and_continues_batch(
             "failed": 1,
         },
     }
-    assert handled_ids == ["fails", "succeeds"]
-    assert "message_id=fails exception_type=RuntimeError" in caplog.text
-    assert "handler unavailable" not in caplog.text
+    assert handled_ids == [long_message_id, "succeeds"]
+    assert "message_id=[REDACTED] exception_type=HTTPStatusError" in caplog.text
+    assert "status_code=502" in caplog.text
+    assert (
+        "request_url=https://api.example.test/send?"
+        "access_token=%5BREDACTED%5D"
+    ) in caplog.text
+    assert f"response_body={'[REDACTED]' + ('x' * 487)}..." in caplog.text
+    assert long_message_id not in caplog.text
+    assert "hidden-query-token" not in caplog.text
 
 
 def test_reel_burst_replies_once_rotates_and_obeys_cooldown(
@@ -663,7 +687,11 @@ def test_gemini_http_failure_logs_status_and_model(
             "https://generativelanguage.googleapis.com/v1beta/"
             "models/gemini-test-model:generateContent",
         )
-        response = httpx.Response(503, request=request)
+        response = httpx.Response(
+            503,
+            text="Gemini service unavailable " + ("x" * 700),
+            request=request,
+        )
         raise httpx.HTTPStatusError(
             "Gemini service unavailable",
             request=request,
@@ -685,8 +713,19 @@ def test_gemini_http_failure_logs_status_and_model(
     assert asyncio.run(handler(event, ())) == FALLBACK_REPLY
     assert "exception_type=HTTPStatusError" in caplog.text
     assert "status=503" in caplog.text
+    assert "status_code=503" in caplog.text
     assert "model=gemini-test-model" in caplog.text
-    assert "Gemini service unavailable" in caplog.text
+    assert (
+        "request_url=https://generativelanguage.googleapis.com/v1beta/"
+        "models/gemini-test-model:generateContent"
+    ) in caplog.text
+    assert (
+        "response_body="
+        + "Gemini service unavailable "
+        + ("x" * 470)
+        + "..."
+    ) in caplog.text
+    assert "x" * 700 not in caplog.text
 
 
 def test_duplicate_fallback_events_send_only_once() -> None:
@@ -1028,7 +1067,9 @@ def test_meta_client_logs_401_response_and_redacts_access_token(
 
     assert "env_var=IG_ACCESS_TOKEN set=True length=7" in caplog.text
     assert "token=[REDACTED]" in caplog.text
-    assert "status=401" in caplog.text
+    assert "status_code=401" in caplog.text
+    assert "request_url=https://graph.instagram.com/v22.0/me/messages" in caplog.text
+    assert "request_url=https://graph.facebook.com/v22.0/me/messages" in caplog.text
     assert "error.code=190" in caplog.text
     assert "error.subcode=123" in caplog.text
     assert (
@@ -1076,7 +1117,11 @@ def test_meta_400_logs_error_code_subcode_message_and_full_body(
     with pytest.raises(httpx.HTTPStatusError):
         asyncio.run(client.send_text("instagram-scoped-sender", "DM reply"))
 
-    assert "status=400" in caplog.text
+    assert "status_code=400" in caplog.text
+    assert (
+        "request_url=https://graph.facebook.com/v22.0/123456789/messages"
+        in caplog.text
+    )
     assert "error.code=100" in caplog.text
     assert "error.subcode=33" in caplog.text
     assert "error.message=Invalid request" in caplog.text
@@ -1085,6 +1130,29 @@ def test_meta_400_logs_error_code_subcode_message_and_full_body(
         '"code":100,"error_subcode":33}}'
     ) in caplog.text
     assert "EAA-test-token" not in caplog.text
+
+
+def test_meta_error_response_body_is_truncated_to_500_chars(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO)
+    body = '{"debug":"' + ("x" * 700) + '"}'
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url == "https://graph.facebook.com/v22.0/me/messages"
+        return httpx.Response(503, text=body)
+
+    client = MetaGraphDMClient(
+        "EAA-test-token",
+        transport=httpx.MockTransport(handler),
+    )
+    with pytest.raises(httpx.HTTPStatusError):
+        asyncio.run(client.send_text("recipient-1", "DM reply"))
+
+    assert "status_code=503" in caplog.text
+    assert "request_url=https://graph.facebook.com/v22.0/me/messages" in caplog.text
+    assert f"response_body={body[:497]}..." in caplog.text
+    assert body not in caplog.text
 
 
 def test_meta_client_falls_back_to_facebook_after_instagram_401(

@@ -13,6 +13,12 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from app.http_logging import (
+    format_http_response,
+    format_http_status_error,
+    redact_sensitive_text,
+    truncate_log_text,
+)
 from app.profiles import PROFILE_TONES
 from app.router import ConversationMessage, HandlerReply, ReplyHandler
 from app.seasonal_events import (
@@ -273,7 +279,7 @@ class MetaGraphDMClient:
 
 
 def _log_meta_response(response: httpx.Response, access_token: str) -> None:
-    response_body = _redact_sensitive_text(response.text, (access_token,))
+    request_url, response_body = format_http_response(response, (access_token,))
     if response.status_code in {400, 401}:
         try:
             response_json = response.json()
@@ -288,14 +294,19 @@ def _log_meta_response(response: httpx.Response, access_token: str) -> None:
         )
         error_message = error.get("message") if isinstance(error, Mapping) else None
         logger.error(
-            "Instagram API error: status=%s error.code=%s error.subcode=%s "
-            "error.message=%s body=%s",
+            "Instagram API error: status_code=%s request_url=%s "
+            "error.code=%s error.subcode=%s error.message=%s response_body=%s",
             response.status_code,
+            request_url,
             error_code if error_code is not None else "unavailable",
             error_subcode if error_subcode is not None else "unavailable",
-            _redact_sensitive_text(
-                error_message if isinstance(error_message, str) else "unavailable",
-                (access_token,),
+            truncate_log_text(
+                redact_sensitive_text(
+                    error_message
+                    if isinstance(error_message, str)
+                    else "unavailable",
+                    (access_token,),
+                )
             ),
             response_body,
         )
@@ -303,35 +314,11 @@ def _log_meta_response(response: httpx.Response, access_token: str) -> None:
 
     log_response = logger.error if response.is_error else logger.info
     log_response(
-        "Instagram API response: status=%s body=%s",
+        "Instagram API response: status_code=%s request_url=%s response_body=%s",
         response.status_code,
+        request_url,
         response_body,
     )
-
-
-def _redact_sensitive_text(
-    text: str,
-    extra_secrets: Sequence[str] = (),
-) -> str:
-    secrets = {
-        os.getenv(name, "")
-        for name in (
-            "GEMINI_API_KEY",
-            "IG_ACCESS_TOKEN",
-            "IG_APP_SECRET",
-            "IG_VERIFY_TOKEN",
-            "ELEVENLABS_API_KEY",
-            "DATABASE_URL",
-        )
-    }
-    secrets.update(extra_secrets)
-    for secret in sorted(
-        (value for value in secrets if value),
-        key=len,
-        reverse=True,
-    ):
-        text = text.replace(secret, "[REDACTED]")
-    return text
 
 
 def _format_redacted_exception(
@@ -339,7 +326,40 @@ def _format_redacted_exception(
     sensitive_values: Sequence[str],
 ) -> str:
     details = "".join(format_exception(error))
-    return _redact_sensitive_text(details, sensitive_values)
+    return redact_sensitive_text(details, sensitive_values)
+
+
+def _log_reply_failure(
+    context: str,
+    error: Exception,
+    model: str | None,
+    sensitive_values: Sequence[str],
+) -> None:
+    if isinstance(error, httpx.HTTPStatusError):
+        status_code, request_url, response_body = format_http_status_error(
+            error,
+            sensitive_values,
+        )
+        logger.error(
+            "%s failed: exception_type=%s status=%s model=%s status_code=%s "
+            "request_url=%s response_body=%s",
+            context,
+            type(error).__name__,
+            status_code,
+            model or "unavailable",
+            status_code,
+            request_url,
+            response_body,
+        )
+        return
+
+    logger.error(
+        "%s failed: exception_type=%s status=unavailable model=%s\n%s",
+        context,
+        type(error).__name__,
+        model or "unavailable",
+        _format_redacted_exception(error, sensitive_values),
+    )
 
 
 def create_text_reply_handler(
@@ -364,18 +384,11 @@ def create_text_reply_handler(
                 system_instruction=_system_instruction(event),
             )
         except Exception as error:
-            status = (
-                error.response.status_code
-                if isinstance(error, httpx.HTTPStatusError)
-                else "unavailable"
-            )
-            logger.error(
-                "Text reply generation failed: exception_type=%s status=%s "
-                "model=%s\n%s",
-                type(error).__name__,
-                status,
-                model or "unavailable",
-                _format_redacted_exception(error, sensitive_values),
+            _log_reply_failure(
+                "Text reply generation",
+                error,
+                model,
+                sensitive_values,
             )
             return fallback
         return reply if reply and reply.strip() else fallback
@@ -415,18 +428,11 @@ def create_voice_reply_handler(
                 return reply
             audio = await text_to_speech(reply)
         except Exception as error:
-            status = (
-                error.response.status_code
-                if isinstance(error, httpx.HTTPStatusError)
-                else "unavailable"
-            )
-            logger.error(
-                "Voice reply generation failed: exception_type=%s status=%s "
-                "model=%s\n%s",
-                type(error).__name__,
-                status,
-                model or "unavailable",
-                _format_redacted_exception(error, sensitive_values),
+            _log_reply_failure(
+                "Voice reply generation",
+                error,
+                model,
+                sensitive_values,
             )
             return fallback
         return HandlerReply(text=reply, audio=audio) if audio else reply
