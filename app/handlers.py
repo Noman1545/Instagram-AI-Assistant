@@ -302,38 +302,34 @@ class MetaGraphDMClient:
                 "recipient": {"id": recipient_id},
                 "message": {"text": text},
             }
-            facebook_url = (
-                f"https://graph.facebook.com/{self._graph_version}/me/messages"
-            )
-            endpoint_id = self._page_id or self._ig_user_id
-            if endpoint_id:
-                facebook_url = (
-                    f"https://graph.facebook.com/{self._graph_version}/"
-                    f"{endpoint_id}/messages"
-                )
-
             page_token = self._access_token.startswith("EAA")
             token_type = "Page" if page_token else "IG"
+            token_prefix = "EAA" if page_token else "non-EAA"
+            graph_host = (
+                "https://graph.facebook.com"
+                if page_token
+                else "https://graph.instagram.com"
+            )
+            endpoint_id = self._page_id if page_token else self._ig_user_id
+            endpoint = (
+                f"{graph_host}/{self._graph_version}/"
+                f"{endpoint_id or 'me'}/messages"
+            )
 
             async def post(url: str) -> httpx.Response:
                 logger.info(
-                    "Instagram DM request: endpoint=%s token_type=%s",
+                    "Instagram DM send: endpoint=%s recipient_id=%s "
+                    "token_type=%s token_prefix=%s reply_text=%s",
                     url,
+                    recipient_id,
                     token_type,
+                    token_prefix,
+                    redact_sensitive_text(text, (self._access_token,)),
                 )
                 return await client.post(url, headers=headers, json=payload)
 
-            if page_token:
-                response = await post(facebook_url)
-            else:
-                response = await post(
-                    f"https://graph.instagram.com/{self._graph_version}/me/messages"
-                )
-
+            response = await post(endpoint)
             _log_meta_response(response, self._access_token)
-            if response.status_code == 401 and not page_token:
-                response = await post(facebook_url)
-                _log_meta_response(response, self._access_token)
             response.raise_for_status()
         return True
 

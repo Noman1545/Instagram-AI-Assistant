@@ -1096,10 +1096,7 @@ def test_meta_client_logs_401_response_and_redacts_access_token(
     async def scenario() -> None:
         async def handler(request: httpx.Request) -> httpx.Response:
             calls.append(str(request.url))
-            assert request.url in (
-                "https://graph.instagram.com/v22.0/me/messages",
-                "https://graph.facebook.com/v22.0/me/messages",
-            )
+            assert request.url == "https://graph.instagram.com/v22.0/me/messages"
             assert request.headers["authorization"] == "Bearer ig-test"
             assert json.loads(request.content) == {
                 "recipient": {"id": "recipient-1"},
@@ -1129,7 +1126,11 @@ def test_meta_client_logs_401_response_and_redacts_access_token(
     assert "token=[REDACTED]" in caplog.text
     assert "status_code=401" in caplog.text
     assert "request_url=https://graph.instagram.com/v22.0/me/messages" in caplog.text
-    assert "request_url=https://graph.facebook.com/v22.0/me/messages" in caplog.text
+    assert (
+        "endpoint=https://graph.instagram.com/v22.0/me/messages "
+        "recipient_id=recipient-1 token_type=IG token_prefix=non-EAA "
+        "reply_text=DM reply"
+    ) in caplog.text
     assert "error.code=190" in caplog.text
     assert "error.subcode=123" in caplog.text
     assert (
@@ -1137,10 +1138,7 @@ def test_meta_client_logs_401_response_and_redacts_access_token(
         in caplog.text
     )
     assert "ig-test" not in caplog.text
-    assert calls == [
-        "https://graph.instagram.com/v22.0/me/messages",
-        "https://graph.facebook.com/v22.0/me/messages",
-    ]
+    assert calls == ["https://graph.instagram.com/v22.0/me/messages"]
 
 
 def test_meta_400_logs_error_code_subcode_message_and_full_body(
@@ -1182,6 +1180,11 @@ def test_meta_400_logs_error_code_subcode_message_and_full_body(
         "request_url=https://graph.facebook.com/v22.0/123456789/messages"
         in caplog.text
     )
+    assert (
+        "endpoint=https://graph.facebook.com/v22.0/123456789/messages "
+        "recipient_id=instagram-scoped-sender token_type=Page "
+        "token_prefix=EAA reply_text=DM reply"
+    ) in caplog.text
     assert "error.code=100" in caplog.text
     assert "error.subcode=33" in caplog.text
     assert "error.message=Invalid request" in caplog.text
@@ -1215,7 +1218,7 @@ def test_meta_error_response_body_is_truncated_to_500_chars(
     assert body not in caplog.text
 
 
-def test_meta_client_falls_back_to_facebook_after_instagram_401(
+def test_ig_token_uses_instagram_user_id_and_never_cross_falls_back(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     caplog.set_level(logging.INFO)
@@ -1228,75 +1231,35 @@ def test_meta_client_falls_back_to_facebook_after_instagram_401(
             "recipient": {"id": "recipient-1"},
             "message": {"text": "DM reply"},
         }
-        if request.url.host == "graph.instagram.com":
-            assert request.url.path == "/v22.0/me/messages"
-            return httpx.Response(
-                401,
-                json={
-                    "error": {
-                        "message": "Invalid token ig-test",
-                        "code": 190,
-                        "error_subcode": 123,
-                    }
-                },
-            )
         assert request.url == (
-            "https://graph.facebook.com/v22.0/123456789/messages"
+            "https://graph.instagram.com/v22.0/987654321/messages"
         )
-        assert "token_type=IG" in caplog.text
-        assert (
-            "endpoint=https://graph.facebook.com/v22.0/123456789/messages "
-            "token_type=IG"
-        ) in caplog.text
-        assert "error.code=190" in caplog.text
-        assert "error.subcode=123" in caplog.text
-        assert "Invalid token [REDACTED]" in caplog.text
-        return httpx.Response(200, json={"message_id": "fallback-ok"})
-
-    client = MetaGraphDMClient(
-        "ig-test",
-        page_id="123456789",
-        transport=httpx.MockTransport(handler),
-    )
-    assert asyncio.run(client.send_text("recipient-1", "DM reply")) is True
-    assert calls == [
-        "https://graph.instagram.com/v22.0/me/messages",
-        "https://graph.facebook.com/v22.0/123456789/messages",
-    ]
-
-
-def test_ig_user_id_prevents_facebook_me_fallback(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    caplog.set_level(logging.INFO)
-    calls: list[str] = []
-
-    async def handler(request: httpx.Request) -> httpx.Response:
-        calls.append(str(request.url))
-        assert request.headers["authorization"] == "Bearer ig-test"
-        if request.url.host == "graph.instagram.com":
-            return httpx.Response(401, json={"error": {"message": "expired"}})
-        assert request.url == (
-            "https://graph.facebook.com/v22.0/987654321/messages"
+        return httpx.Response(
+            401,
+            json={
+                "error": {
+                    "message": "Invalid token ig-test",
+                    "code": 190,
+                    "error_subcode": 123,
+                }
+            },
         )
-        return httpx.Response(200, json={"message_id": "sent"})
 
     client = MetaGraphDMClient(
         "ig-test",
         ig_user_id="987654321",
         transport=httpx.MockTransport(handler),
     )
+    with pytest.raises(httpx.HTTPStatusError):
+        asyncio.run(client.send_text("recipient-1", "DM reply"))
 
-    assert asyncio.run(client.send_text("recipient-1", "DM reply")) is True
-    assert calls == [
-        "https://graph.instagram.com/v22.0/me/messages",
-        "https://graph.facebook.com/v22.0/987654321/messages",
-    ]
+    assert calls == ["https://graph.instagram.com/v22.0/987654321/messages"]
     assert (
-        "endpoint=https://graph.facebook.com/v22.0/987654321/messages "
-        "token_type=IG"
+        "endpoint=https://graph.instagram.com/v22.0/987654321/messages "
+        "recipient_id=recipient-1 token_type=IG token_prefix=non-EAA "
+        "reply_text=DM reply"
     ) in caplog.text
-    assert "https://graph.facebook.com/v22.0/me/messages" not in caplog.text
+    assert "https://graph.facebook.com/" not in caplog.text
 
 
 def test_eaa_token_uses_facebook_graph_with_same_token(
@@ -1306,7 +1269,7 @@ def test_eaa_token_uses_facebook_graph_with_same_token(
 
     async def handler(request: httpx.Request) -> httpx.Response:
         assert request.url == (
-            "https://graph.facebook.com/v22.0/123456789/messages"
+            "https://graph.facebook.com/v22.0/me/messages"
         )
         assert request.headers["authorization"] == "Bearer EAA-test-token"
         assert json.loads(request.content) == {
@@ -1322,9 +1285,11 @@ def test_eaa_token_uses_facebook_graph_with_same_token(
     )
     assert asyncio.run(client.send_text("recipient-1", "DM reply")) is True
     assert (
-        "endpoint=https://graph.facebook.com/v22.0/123456789/messages "
-        "token_type=Page"
+        "endpoint=https://graph.facebook.com/v22.0/me/messages "
+        "recipient_id=recipient-1 token_type=Page token_prefix=EAA "
+        "reply_text=DM reply"
     ) in caplog.text
+    assert "https://graph.facebook.com/v22.0/123456789/messages" not in caplog.text
 
 
 def test_live_senders_use_configured_graph_ids(
