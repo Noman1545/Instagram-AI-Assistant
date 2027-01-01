@@ -28,6 +28,8 @@ from app.handlers import (
 )
 from app.ig_webhook import (
     IncomingMessageEvent,
+    extract_message_events,
+    extract_owner_commands,
     RedactWebhookQueryStringMiddleware,
     app as webhook_app,
     create_app,
@@ -1143,7 +1145,7 @@ def test_meta_client_logs_401_response_and_redacts_access_token(
         "endpoint_id_env_var=IG_USER_ID access_token_env_var=IG_ACCESS_TOKEN "
         "recipient_id=recipient-1 "
         "token_type=IG token_prefix=non-EAA "
-        "reply_text=DM reply"
+        "reply_length=8"
     ) in caplog.text
     assert "error.code=190" in caplog.text
     assert "error.subcode=123" in caplog.text
@@ -1198,7 +1200,7 @@ def test_meta_400_logs_error_code_subcode_message_and_full_body(
         "endpoint=https://graph.facebook.com/v22.0/123456789/messages "
         "endpoint_id_env_var=IG_USER_ID access_token_env_var=IG_ACCESS_TOKEN "
         "recipient_id=instagram-scoped-sender token_type=Page "
-        "token_prefix=EAA reply_text=DM reply"
+        "token_prefix=EAA reply_length=8"
     ) in caplog.text
     assert "error.code=100" in caplog.text
     assert "error.subcode=33" in caplog.text
@@ -1279,7 +1281,7 @@ def test_ig_token_uses_facebook_graph_and_instagram_user_id(
         "endpoint_id_env_var=IG_USER_ID access_token_env_var=IG_ACCESS_TOKEN "
         "recipient_id=recipient-1 "
         "token_type=IG token_prefix=non-EAA "
-        "reply_text=DM reply"
+        "reply_length=8"
     ) in caplog.text
 
 
@@ -1327,7 +1329,7 @@ def test_eaa_token_uses_facebook_graph_with_same_token(
         "endpoint_id_env_var=IG_USER_ID access_token_env_var=IG_ACCESS_TOKEN "
         "recipient_id=recipient-1 "
         "token_type=Page token_prefix=EAA "
-        "reply_text=DM reply"
+        "reply_length=8"
     ) in caplog.text
     assert "https://graph.facebook.com/v22.0/me/messages" not in caplog.text
 
@@ -1559,3 +1561,70 @@ def test_elevenlabs_voice_transcribes_and_synthesizes_with_configured_key() -> N
         assert len(calls) == 3
 
     asyncio.run(scenario())
+
+
+def test_meta_error_logs_fbtrace_id_and_redacts_message_id(caplog) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == "https://graph.facebook.com/v22.0/123/messages"
+        return httpx.Response(
+            403,
+            json={
+                "error": {"code": 100, "error_subcode": 33, "fbtrace_id": "trace-1"},
+                "message_id": "very-long-private-id",
+            },
+        )
+
+    client = MetaGraphDMClient(
+        "EAAsecret", ig_user_id="123", transport=httpx.MockTransport(respond)
+    )
+    with pytest.raises(httpx.HTTPStatusError):
+        asyncio.run(client.send_text("42", "private reply"))
+
+    assert "fbtrace_id=trace-1" in caplog.text
+    assert "very-long-private-id" not in caplog.text
+    assert "private reply" not in caplog.text
+    assert "EAAsecret" not in caplog.text
+
+
+def test_instagram_login_token_uses_instagram_host() -> None:
+    urls = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        urls.append(str(request.url))
+        return httpx.Response(200, json={})
+
+    client = MetaGraphDMClient(
+        "IGAAtest", ig_user_id="123", transport=httpx.MockTransport(respond)
+    )
+    asyncio.run(client.send_text("42", "hi"))
+
+    assert urls == ["https://graph.instagram.com/v22.0/123/messages"]
+
+
+def test_echo_messages_are_ignored() -> None:
+    payload = {
+        "entry": [
+            {
+                "messaging": [
+                    {
+                        "sender": {"id": "123"},
+                        "message": {"mid": "m1", "text": "hi", "is_echo": True},
+                    }
+                ]
+            }
+        ]
+    }
+
+    assert extract_message_events(payload) == []
+
+
+def test_owner_commands_come_only_from_echoes() -> None:
+    def item(text: str, is_echo: bool) -> dict:
+        return {
+            "recipient": {"id": "42"},
+            "message": {"mid": "m", "text": text, "is_echo": is_echo},
+        }
+
+    payload = {"entry": [{"messaging": [item("/stop", True), item("/stop", False)]}]}
+
+    assert extract_owner_commands(payload) == [("/stop", "42")]
