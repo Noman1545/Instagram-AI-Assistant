@@ -21,6 +21,7 @@ from app.handlers import (
     MetaGraphDMClient,
     create_live_burst_sender,
     create_live_handlers,
+    create_outbound_reply_handler,
     create_seasonal_reply_handler,
     create_text_reply_handler,
     create_voice_reply_handler,
@@ -531,7 +532,9 @@ def test_reply_handlers_provide_fallbacks_and_optional_tts() -> None:
     asyncio.run(scenario())
 
 
-def test_text_reply_failure_logs_only_exception_type(caplog: pytest.LogCaptureFixture) -> None:
+def test_text_reply_failure_logs_redacted_exception_details(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     marker = "private-test-marker"
 
     async def failed_completion(
@@ -543,7 +546,10 @@ def test_text_reply_failure_logs_only_exception_type(caplog: pytest.LogCaptureFi
         del _prompt, _history, system_instruction
         raise RuntimeError(marker)
 
-    handler = create_text_reply_handler(failed_completion)
+    handler = create_text_reply_handler(
+        failed_completion,
+        sensitive_values=(marker,),
+    )
     event = IncomingMessageEvent(
         session_id="ig:sender-1",
         sender_id="sender-1",
@@ -553,7 +559,49 @@ def test_text_reply_failure_logs_only_exception_type(caplog: pytest.LogCaptureFi
     )
     assert asyncio.run(handler(event, ())) == FALLBACK_REPLY
     assert "RuntimeError" in caplog.text
+    assert "[REDACTED]" in caplog.text
     assert marker not in caplog.text
+
+
+def test_duplicate_fallback_events_send_only_once() -> None:
+    sent_replies: list[str] = []
+
+    async def failed_completion(
+        _prompt: str,
+        _history: Sequence[ConversationMessage],
+        *,
+        system_instruction: str,
+    ) -> str:
+        del _prompt, _history, system_instruction
+        raise RuntimeError("completion unavailable")
+
+    async def sender(_recipient_id: str, text: str) -> bool:
+        sent_replies.append(text)
+        return True
+
+    handler = create_outbound_reply_handler(
+        create_text_reply_handler(failed_completion),
+        sender,
+    )
+    router = EventRouter(text_handler=handler, voice_handler=handler)
+    event = IncomingMessageEvent(
+        session_id="ig:sender-1",
+        sender_id="sender-1",
+        message_id="fallback-duplicate-1",
+        kind="text",
+        text="hello",
+    )
+
+    async def scenario() -> None:
+        first = await router.handle_event(event)
+        duplicate = await router.handle_event(event)
+
+        assert first.status == "processed"
+        assert first.reply == FALLBACK_REPLY
+        assert duplicate.status == "duplicate"
+        assert sent_replies == [FALLBACK_REPLY]
+
+    asyncio.run(scenario())
 
 
 def test_webhook_query_is_redacted_after_request() -> None:
@@ -617,11 +665,49 @@ def test_live_handlers_use_safe_fallbacks_when_keys_are_missing() -> None:
     asyncio.run(scenario())
 
 
-def test_new_year_seasonal_greeting_triggers_during_configured_window(
+def test_new_year_greeting_is_jan1_only_and_preserves_normal_reply(
     tmp_path: Path,
 ) -> None:
     config, override = seasonal_settings(tmp_path)
-    new_year_eve = datetime(2026, 12, 31, 12, tzinfo=ZoneInfo("Asia/Karachi"))
+    current = [datetime(2026, 12, 31, 12, tzinfo=ZoneInfo("Asia/Karachi"))]
+    normal_replies: list[str] = []
+
+    async def normal_reply(
+        event: IncomingMessageEvent,
+        _history: Sequence[ConversationMessage],
+    ) -> str:
+        normal_replies.append(event.sender_id)
+        return "normal reply"
+
+    handler = create_seasonal_reply_handler(
+        normal_reply,
+        config,
+        override,
+        clock=lambda: current[0],
+    )
+
+    async def scenario() -> tuple[str | HandlerReply, ...]:
+        before = await handler(seasonal_event("sender-1"), ())
+        current[0] = datetime(2027, 1, 1, 12, tzinfo=ZoneInfo("Asia/Karachi"))
+        during = await handler(seasonal_event("sender-1"), ())
+        repeat = await handler(seasonal_event("sender-1"), ())
+        current[0] = datetime(2027, 1, 2, 12, tzinfo=ZoneInfo("Asia/Karachi"))
+        after = await handler(seasonal_event("sender-1"), ())
+        return before, during, repeat, after
+
+    before, during, repeat, after = asyncio.run(scenario())
+    assert before == "normal reply"
+    assert isinstance(during, str) and during.endswith("\nnormal reply")
+    assert during.startswith("Main Noman") and "Happy New Year!" in during
+    assert repeat == "normal reply"
+    assert after == "normal reply"
+    assert normal_replies == ["sender-1"] * 4
+
+
+def test_new_year_manual_override_cannot_greet_outside_jan1(
+    tmp_path: Path,
+) -> None:
+    config, override = seasonal_settings(tmp_path, override="new_year")
 
     async def normal_reply(
         _event: IncomingMessageEvent,
@@ -633,14 +719,10 @@ def test_new_year_seasonal_greeting_triggers_during_configured_window(
         normal_reply,
         config,
         override,
-        clock=lambda: new_year_eve,
+        clock=lambda: datetime(2026, 12, 31, 12, tzinfo=ZoneInfo("Asia/Karachi")),
     )
-    reply = asyncio.run(handler(seasonal_event(), ()))
 
-    assert reply == (
-        "Main Noman ka assistant hoon — Noman abhi busy hain, "
-        "unki taraf se Happy New Year!"
-    )
+    assert asyncio.run(handler(seasonal_event(), ())) == "normal reply"
 
 
 def test_missing_configured_seasonal_file_falls_back_to_example(
@@ -678,19 +760,19 @@ def test_manual_ramadan_override_switches_event_without_sighting_date(
 
     assert reply == (
         "Main Noman ka assistant hoon — Noman abhi busy hain, "
-        "unki taraf se Ramadan Mubarak!"
+        "unki taraf se Ramadan Mubarak!\nnormal reply"
     )
 
 
 def test_higher_priority_event_wins_overlapping_windows(tmp_path: Path) -> None:
     config, override = seasonal_settings(
         tmp_path,
-        sightings={"ramadan_start_date": "2026-12-31"},
+        sightings={"ramadan_start_date": "2027-01-01"},
     )
     event = select_active_event(
         config,
         override=override,
-        now=datetime(2026, 12, 31, tzinfo=ZoneInfo("Asia/Karachi")),
+        now=datetime(2027, 1, 1, tzinfo=ZoneInfo("Asia/Karachi")),
     )
 
     assert event is not None
@@ -714,7 +796,7 @@ def test_seasonal_greeting_is_limited_per_sender_and_event(tmp_path: Path) -> No
         config,
         override,
         guard=guard,
-        clock=lambda: datetime(2026, 7, 1, tzinfo=ZoneInfo("Asia/Karachi")),
+        clock=lambda: datetime(2027, 1, 1, tzinfo=ZoneInfo("Asia/Karachi")),
     )
 
     async def scenario() -> tuple[str | HandlerReply, str | HandlerReply]:
@@ -722,13 +804,18 @@ def test_seasonal_greeting_is_limited_per_sender_and_event(tmp_path: Path) -> No
         repeat = await handler(seasonal_event("sender-1"), ())
         other_sender = await handler(seasonal_event("sender-2"), ())
         assert other_sender.startswith("Main Noman")
+        assert "normal reply" in other_sender
         return first, repeat
 
     first, repeat = asyncio.run(scenario())
 
-    assert isinstance(first, str) and first.endswith("Happy New Year!")
+    assert (
+        isinstance(first, str)
+        and "Happy New Year!" in first
+        and first.endswith("\nnormal reply")
+    )
     assert repeat == "normal reply"
-    assert normal_replies == ["sender-1"]
+    assert normal_replies == ["sender-1", "sender-1", "sender-2"]
 
 
 def test_gemini_and_meta_clients_use_expected_api_requests() -> None:
@@ -779,10 +866,15 @@ def test_meta_client_logs_401_response_and_redacts_access_token(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     caplog.set_level(logging.INFO)
+    calls: list[str] = []
 
     async def scenario() -> None:
         async def handler(request: httpx.Request) -> httpx.Response:
-            assert request.url == "https://graph.instagram.com/v22.0/me/messages"
+            calls.append(str(request.url))
+            assert request.url in (
+                "https://graph.instagram.com/v22.0/me/messages",
+                "https://graph.facebook.com/v22.0/me/messages",
+            )
             assert request.headers["authorization"] == "Bearer ig-test"
             assert json.loads(request.content) == {
                 "recipient": {"id": "recipient-1"},
@@ -794,6 +886,7 @@ def test_meta_client_logs_401_response_and_redacts_access_token(
                     "error": {
                         "message": "Invalid token ig-test",
                         "code": 190,
+                        "error_subcode": 123,
                     }
                 },
             )
@@ -811,11 +904,61 @@ def test_meta_client_logs_401_response_and_redacts_access_token(
     assert "token=[REDACTED]" in caplog.text
     assert "status=401" in caplog.text
     assert "error.code=190" in caplog.text
+    assert "error.subcode=123" in caplog.text
     assert (
-        '{"error":{"message":"Invalid token [REDACTED]","code":190}}'
+        '{"error":{"message":"Invalid token [REDACTED]","code":190,"error_subcode":123}}'
         in caplog.text
     )
     assert "ig-test" not in caplog.text
+    assert calls == [
+        "https://graph.instagram.com/v22.0/me/messages",
+        "https://graph.facebook.com/v22.0/me/messages",
+    ]
+
+
+def test_meta_400_logs_error_code_subcode_message_and_full_body(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO)
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url == (
+            "https://graph.facebook.com/v22.0/123456789/messages"
+        )
+        assert request.headers["authorization"] == "Bearer EAA-test-token"
+        assert json.loads(request.content) == {
+            "recipient": {"id": "instagram-scoped-sender"},
+            "message": {"text": "DM reply"},
+        }
+        return httpx.Response(
+            400,
+            json={
+                "error": {
+                    "message": "Invalid request",
+                    "type": "OAuthException",
+                    "code": 100,
+                    "error_subcode": 33,
+                }
+            },
+        )
+
+    client = MetaGraphDMClient(
+        "EAA-test-token",
+        page_id="123456789",
+        transport=httpx.MockTransport(handler),
+    )
+    with pytest.raises(httpx.HTTPStatusError):
+        asyncio.run(client.send_text("instagram-scoped-sender", "DM reply"))
+
+    assert "status=400" in caplog.text
+    assert "error.code=100" in caplog.text
+    assert "error.subcode=33" in caplog.text
+    assert "error.message=Invalid request" in caplog.text
+    assert (
+        '{"error":{"message":"Invalid request","type":"OAuthException",'
+        '"code":100,"error_subcode":33}}'
+    ) in caplog.text
+    assert "EAA-test-token" not in caplog.text
 
 
 def test_meta_client_falls_back_to_facebook_after_instagram_401(
@@ -839,6 +982,7 @@ def test_meta_client_falls_back_to_facebook_after_instagram_401(
                     "error": {
                         "message": "Invalid token ig-test",
                         "code": 190,
+                        "error_subcode": 123,
                     }
                 },
             )
@@ -846,12 +990,13 @@ def test_meta_client_falls_back_to_facebook_after_instagram_401(
             "https://graph.facebook.com/v22.0/123456789/messages"
         )
         assert "error.code=190" in caplog.text
+        assert "error.subcode=123" in caplog.text
         assert "Invalid token [REDACTED]" in caplog.text
         return httpx.Response(200, json={"message_id": "fallback-ok"})
 
     client = MetaGraphDMClient(
         "ig-test",
-        ig_user_id="123456789",
+        page_id="123456789",
         transport=httpx.MockTransport(handler),
     )
     assert asyncio.run(client.send_text("recipient-1", "DM reply")) is True
@@ -875,23 +1020,23 @@ def test_eaa_token_uses_facebook_graph_with_same_token() -> None:
 
     client = MetaGraphDMClient(
         "EAA-test-token",
-        ig_user_id="123456789",
+        page_id="123456789",
         transport=httpx.MockTransport(handler),
     )
     assert asyncio.run(client.send_text("recipient-1", "DM reply")) is True
 
 
-def test_live_senders_use_configured_ig_user_id(
+def test_live_senders_use_configured_facebook_page_id(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    sent_user_ids: list[str] = []
+    sent_page_ids: list[str] = []
 
     async def send_text(
         client: MetaGraphDMClient,
         _recipient_id: str,
         _text: str,
     ) -> bool:
-        sent_user_ids.append(client._ig_user_id)
+        sent_page_ids.append(client._page_id)
         return True
 
     monkeypatch.setattr(MetaGraphDMClient, "send_text", send_text)
@@ -904,21 +1049,20 @@ def test_live_senders_use_configured_ig_user_id(
     )
 
     async def scenario() -> None:
-        for id_variable in ("IG_USER_ID", "INSTAGRAM_USER_ID"):
-            environment = {
-                "IG_ACCESS_TOKEN": "test-token",
-                id_variable: "123456789",
-                "BOT_EVENT_OVERRIDE": "none",
-            }
-            text_handler, _ = create_live_handlers(environment)
-            burst_sender = create_live_burst_sender(environment)
-            assert burst_sender is not None
-            await text_handler(event, ())
-            await burst_sender("123456789", "burst reply")
+        environment = {
+            "IG_ACCESS_TOKEN": "test-token",
+            "FACEBOOK_PAGE_ID": "123456789",
+            "BOT_EVENT_OVERRIDE": "none",
+        }
+        text_handler, _ = create_live_handlers(environment)
+        burst_sender = create_live_burst_sender(environment)
+        assert burst_sender is not None
+        await text_handler(event, ())
+        await burst_sender("123456789", "burst reply")
 
     asyncio.run(scenario())
 
-    assert sent_user_ids == ["123456789"] * 4
+    assert sent_page_ids == ["123456789", "123456789"]
 
 
 def test_profiles_are_resolved_in_webhook_and_saved_to_conversation_history(

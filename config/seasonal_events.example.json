@@ -15,8 +15,8 @@
         "day": 1
       },
       "active_window": {
-        "before_days": 1,
-        "after_days": 1
+        "before_days": 0,
+        "after_days": 0
       },
       "once_per_sender_per_event": true,
       "default_message": "Main Noman ka assistant hoon — Noman abhi busy hain, unki taraf se Happy New Year!"

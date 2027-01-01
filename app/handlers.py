@@ -7,6 +7,7 @@ import os
 import re
 from collections.abc import Mapping, Sequence
 from datetime import datetime
+from traceback import format_exception
 from typing import TYPE_CHECKING, Protocol
 from urllib.parse import urlsplit
 
@@ -204,14 +205,14 @@ class MetaGraphDMClient:
         access_token: str | None,
         *,
         graph_version: str = DEFAULT_GRAPH_VERSION,
-        ig_user_id: str | None = None,
+        page_id: str | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         if not re.fullmatch(r"v\d+\.\d+", graph_version):
             raise ValueError("graph_version must look like v22.0")
         self._access_token = access_token.strip() if access_token else ""
         self._graph_version = graph_version
-        self._ig_user_id = ig_user_id.strip() if ig_user_id else ""
+        self._page_id = page_id.strip() if page_id else ""
         self._transport = transport
 
     @property
@@ -244,18 +245,18 @@ class MetaGraphDMClient:
                 "message": {"text": text},
             }
             facebook_url = (
-                f"https://graph.facebook.com/{self._graph_version}/"
-                f"{self._ig_user_id}/messages"
+                f"https://graph.facebook.com/{self._graph_version}/me/messages"
             )
+            if self._page_id:
+                facebook_url = (
+                    f"https://graph.facebook.com/{self._graph_version}/"
+                    f"{self._page_id}/messages"
+                )
 
             async def post(url: str) -> httpx.Response:
                 return await client.post(url, headers=headers, json=payload)
 
             page_token = self._access_token.startswith("EAA")
-            if page_token and not self._ig_user_id:
-                raise ValueError(
-                    "IG_USER_ID or INSTAGRAM_USER_ID is required for EAA tokens"
-                )
             if page_token:
                 response = await post(facebook_url)
             else:
@@ -264,7 +265,7 @@ class MetaGraphDMClient:
                 )
 
             _log_meta_response(response, self._access_token)
-            if response.status_code == 401 and not page_token and self._ig_user_id:
+            if response.status_code == 401 and not page_token:
                 response = await post(facebook_url)
                 _log_meta_response(response, self._access_token)
             response.raise_for_status()
@@ -272,18 +273,30 @@ class MetaGraphDMClient:
 
 
 def _log_meta_response(response: httpx.Response, access_token: str) -> None:
-    response_body = response.text.replace(access_token, "[REDACTED]")
-    if response.status_code == 401:
+    response_body = _redact_sensitive_text(response.text, (access_token,))
+    if response.status_code in {400, 401}:
         try:
             response_json = response.json()
         except ValueError:
             response_json = None
         error = response_json.get("error") if isinstance(response_json, Mapping) else None
         error_code = error.get("code") if isinstance(error, Mapping) else None
+        error_subcode = (
+            error.get("error_subcode", error.get("subcode"))
+            if isinstance(error, Mapping)
+            else None
+        )
+        error_message = error.get("message") if isinstance(error, Mapping) else None
         logger.error(
-            "Instagram API authentication response: status=%s error.code=%s body=%s",
+            "Instagram API error: status=%s error.code=%s error.subcode=%s "
+            "error.message=%s body=%s",
             response.status_code,
             error_code if error_code is not None else "unavailable",
+            error_subcode if error_subcode is not None else "unavailable",
+            _redact_sensitive_text(
+                error_message if isinstance(error_message, str) else "unavailable",
+                (access_token,),
+            ),
             response_body,
         )
         return
@@ -296,10 +309,44 @@ def _log_meta_response(response: httpx.Response, access_token: str) -> None:
     )
 
 
+def _redact_sensitive_text(
+    text: str,
+    extra_secrets: Sequence[str] = (),
+) -> str:
+    secrets = {
+        os.getenv(name, "")
+        for name in (
+            "GEMINI_API_KEY",
+            "IG_ACCESS_TOKEN",
+            "IG_APP_SECRET",
+            "IG_VERIFY_TOKEN",
+            "ELEVENLABS_API_KEY",
+            "DATABASE_URL",
+        )
+    }
+    secrets.update(extra_secrets)
+    for secret in sorted(
+        (value for value in secrets if value),
+        key=len,
+        reverse=True,
+    ):
+        text = text.replace(secret, "[REDACTED]")
+    return text
+
+
+def _format_redacted_exception(
+    error: Exception,
+    sensitive_values: Sequence[str],
+) -> str:
+    details = "".join(format_exception(error))
+    return _redact_sensitive_text(details, sensitive_values)
+
+
 def create_text_reply_handler(
     completion: TextCompletion | None = None,
     *,
     fallback: str = DEFAULT_REPLY,
+    sensitive_values: Sequence[str] = (),
 ) -> ReplyHandler:
     """Create a text handler with an explicit fallback for empty or failed replies."""
 
@@ -317,8 +364,8 @@ def create_text_reply_handler(
             )
         except Exception as error:
             logger.error(
-                "Text reply generation failed (%s)",
-                type(error).__name__,
+                "Text reply generation failed:\n%s",
+                _format_redacted_exception(error, sensitive_values),
             )
             return fallback
         return reply if reply and reply.strip() else fallback
@@ -332,6 +379,7 @@ def create_voice_reply_handler(
     text_to_speech: TextToSpeech | None = None,
     *,
     fallback: str = DEFAULT_REPLY,
+    sensitive_values: Sequence[str] = (),
 ) -> ReplyHandler:
     """Create an STT-to-completion handler with optional speech synthesis."""
 
@@ -357,8 +405,8 @@ def create_voice_reply_handler(
             audio = await text_to_speech(reply)
         except Exception as error:
             logger.error(
-                "Voice reply generation failed (%s)",
-                type(error).__name__,
+                "Voice reply generation failed:\n%s",
+                _format_redacted_exception(error, sensitive_values),
             )
             return fallback
         return HandlerReply(text=reply, audio=audio) if audio else reply
@@ -393,7 +441,7 @@ def create_seasonal_reply_handler(
     guard: SeasonalGreetingGuard | None = None,
     clock: Clock | None = None,
 ) -> ReplyHandler:
-    """Prefer a configured seasonal greeting, then fall through to normal replies."""
+    """Add an eligible one-time seasonal greeting to the normal reply."""
     greeting_guard = guard if guard is not None else SeasonalGreetingGuard()
 
     async def handle(
@@ -401,11 +449,18 @@ def create_seasonal_reply_handler(
         history: Sequence[ConversationMessage],
     ) -> str | HandlerReply:
         current = clock() if clock is not None else datetime.now(config.timezone)
+        local_now = current.astimezone(config.timezone)
         seasonal_event = select_active_event(
             config,
             override=override,
             now=current,
         )
+        if (
+            seasonal_event is not None
+            and seasonal_event.name == "new_year"
+            and (local_now.month, local_now.day) != (1, 1)
+        ):
+            seasonal_event = None
         if seasonal_event is not None:
             if (
                 not seasonal_event.once_per_sender_per_event
@@ -415,7 +470,14 @@ def create_seasonal_reply_handler(
                     f"{seasonal_event.instance_key(config, current, override)}",
                 )
             ):
-                return seasonal_event.message_for(event.profile_role)
+                reply = await handler(event, history)
+                greeting = seasonal_event.message_for(event.profile_role)
+                if isinstance(reply, HandlerReply):
+                    return HandlerReply(
+                        text=f"{greeting}\n{reply.text}",
+                        audio=reply.audio,
+                    )
+                return f"{greeting}\n{reply}"
         return await handler(event, history)
 
     return handle
@@ -430,10 +492,7 @@ def create_live_handlers(
     gemini_model = env.get("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip()
     elevenlabs_key = env.get("ELEVENLABS_API_KEY", "").strip()
     access_token = env.get(IG_ACCESS_TOKEN_ENV_VAR, "").strip()
-    ig_user_id = (
-        env.get("IG_USER_ID", "").strip()
-        or env.get("INSTAGRAM_USER_ID", "").strip()
-    )
+    page_id = env.get("FACEBOOK_PAGE_ID", "").strip()
     graph_version = env.get("IG_GRAPH_VERSION", DEFAULT_GRAPH_VERSION).strip()
     voice_id = env.get("ELEVENLABS_VOICE_ID", "").strip()
     seasonal_config, event_override = load_seasonal_config(env)
@@ -451,13 +510,16 @@ def create_live_handlers(
     dm_client = MetaGraphDMClient(
         access_token,
         graph_version=graph_version or DEFAULT_GRAPH_VERSION,
-        ig_user_id=ig_user_id,
+        page_id=page_id,
     )
     sender = dm_client.send_text if dm_client.enabled else None
 
     text_handler = create_outbound_reply_handler(
         create_seasonal_reply_handler(
-            create_text_reply_handler(completion),
+            create_text_reply_handler(
+                completion,
+                sensitive_values=(gemini_key,),
+            ),
             seasonal_config,
             event_override,
             guard=seasonal_guard,
@@ -470,6 +532,7 @@ def create_live_handlers(
                 voice.transcribe if voice is not None else None,
                 completion,
                 voice.synthesize if voice is not None and voice_id else None,
+                sensitive_values=(gemini_key, elevenlabs_key),
             ),
             seasonal_config,
             event_override,
@@ -486,17 +549,14 @@ def create_live_burst_sender(
     """Create an optional Meta sender for rotating burst replies."""
     env = os.environ if environment is None else environment
     access_token = env.get(IG_ACCESS_TOKEN_ENV_VAR, "").strip()
-    ig_user_id = (
-        env.get("IG_USER_ID", "").strip()
-        or env.get("INSTAGRAM_USER_ID", "").strip()
-    )
+    page_id = env.get("FACEBOOK_PAGE_ID", "").strip()
     graph_version = env.get("IG_GRAPH_VERSION", DEFAULT_GRAPH_VERSION).strip()
     if not access_token:
         return None
     return MetaGraphDMClient(
         access_token,
         graph_version=graph_version or DEFAULT_GRAPH_VERSION,
-        ig_user_id=ig_user_id,
+        page_id=page_id,
     ).send_text
 
 
