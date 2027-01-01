@@ -9,5 +9,5 @@ wheels/
 # Virtual environments
 .venv
 .env
-/config/dm_profiles.local.json
-/config/seasonal_events.local.json
+config/dm_profiles.local.json
+config/seasonal_events.local.json
