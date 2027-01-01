@@ -311,9 +311,18 @@ class MetaGraphDMClient:
                 else "https://graph.instagram.com"
             )
             if page_token:
-                endpoint_id = self._ig_user_id or self._page_id
+                if self._ig_user_id:
+                    endpoint_id = self._ig_user_id
+                    endpoint_id_source = "IG_USER_ID"
+                elif self._page_id:
+                    endpoint_id = self._page_id
+                    endpoint_id_source = "FACEBOOK_PAGE_ID"
+                else:
+                    endpoint_id = ""
+                    endpoint_id_source = "me"
             else:
                 endpoint_id = self._ig_user_id
+                endpoint_id_source = "IG_USER_ID" if endpoint_id else "me"
             endpoint = (
                 f"{graph_host}/{self._graph_version}/"
                 f"{endpoint_id or 'me'}/messages"
@@ -321,9 +330,10 @@ class MetaGraphDMClient:
 
             async def post(url: str) -> httpx.Response:
                 logger.info(
-                    "Instagram DM send: endpoint=%s recipient_id=%s "
-                    "token_type=%s token_prefix=%s reply_text=%s",
+                    "Instagram DM send: endpoint=%s endpoint_id_source=%s "
+                    "recipient_id=%s token_type=%s token_prefix=%s reply_text=%s",
                     url,
+                    endpoint_id_source,
                     recipient_id,
                     token_type,
                     token_prefix,

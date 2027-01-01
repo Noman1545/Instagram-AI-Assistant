@@ -1128,7 +1128,8 @@ def test_meta_client_logs_401_response_and_redacts_access_token(
     assert "request_url=https://graph.instagram.com/v22.0/me/messages" in caplog.text
     assert (
         "endpoint=https://graph.instagram.com/v22.0/me/messages "
-        "recipient_id=recipient-1 token_type=IG token_prefix=non-EAA "
+        "endpoint_id_source=me recipient_id=recipient-1 "
+        "token_type=IG token_prefix=non-EAA "
         "reply_text=DM reply"
     ) in caplog.text
     assert "error.code=190" in caplog.text
@@ -1182,6 +1183,7 @@ def test_meta_400_logs_error_code_subcode_message_and_full_body(
     )
     assert (
         "endpoint=https://graph.facebook.com/v22.0/123456789/messages "
+        "endpoint_id_source=FACEBOOK_PAGE_ID "
         "recipient_id=instagram-scoped-sender token_type=Page "
         "token_prefix=EAA reply_text=DM reply"
     ) in caplog.text
@@ -1263,7 +1265,8 @@ def test_ig_token_uses_instagram_user_id_and_never_cross_falls_back(
     assert calls == ["https://graph.instagram.com/v22.0/987654321/messages"]
     assert (
         "endpoint=https://graph.instagram.com/v22.0/987654321/messages "
-        "recipient_id=recipient-1 token_type=IG token_prefix=non-EAA "
+        "endpoint_id_source=IG_USER_ID recipient_id=recipient-1 "
+        "token_type=IG token_prefix=non-EAA "
         "reply_text=DM reply"
     ) in caplog.text
     assert "https://graph.facebook.com/" not in caplog.text
@@ -1294,7 +1297,8 @@ def test_eaa_token_uses_facebook_graph_with_same_token(
     assert asyncio.run(client.send_text("recipient-1", "DM reply")) is True
     assert (
         "endpoint=https://graph.facebook.com/v22.0/123456789/messages "
-        "recipient_id=recipient-1 token_type=Page token_prefix=EAA "
+        "endpoint_id_source=IG_USER_ID recipient_id=recipient-1 "
+        "token_type=Page token_prefix=EAA "
         "reply_text=DM reply"
     ) in caplog.text
     assert "https://graph.facebook.com/v22.0/me/messages" not in caplog.text
