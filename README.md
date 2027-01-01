@@ -18,15 +18,10 @@ and optional Gemini, ElevenLabs, and Instagram Messaging integrations.
    `GEMINI_API_KEY`, `ELEVENLABS_API_KEY`, and `IG_ACCESS_TOKEN`. Gemini uses
    `GEMINI_MODEL=gemini-3.6-flash` by default; override it with a model available
    to your API key. Set `ELEVENLABS_VOICE_ID` to enable synthesized voice
-   replies. Instagram outbound messaging needs a token with the required
-   messaging access. The client uses
-   `https://graph.instagram.com/{version}/me/messages` for Instagram User
-   tokens, or `https://graph.facebook.com/{version}/me/messages` for Page tokens
-   beginning with `EAA`. `IG_USER_ID` (or legacy `INSTAGRAM_USER_ID`) selects
-   the Instagram Graph `/{id}/messages` endpoint and takes precedence for the
-   Facebook Graph `/{id}/messages` endpoint. `FACEBOOK_PAGE_ID` is used for
-   Facebook Graph only when no Instagram ID is configured. The token type
-   determines the host; it does not fall back across Graph APIs.
+   replies. Instagram outbound messaging requires `IG_ACCESS_TOKEN` and
+   `IG_USER_ID`; the sender always posts to
+   `https://graph.facebook.com/v22.0/{IG_USER_ID}/messages`, regardless of
+   token prefix. It does not fall back to `/me/messages` or another Graph host.
    Sender roles may be configured by numeric Instagram sender ID in the ignored
    `config/dm_profiles.local.json`; start from `config/dm_profiles.example.json`.
 4. Start the local webhook app:

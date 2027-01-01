@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 import os
-import re
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 from traceback import format_exception
@@ -260,16 +259,10 @@ class MetaGraphDMClient:
         self,
         access_token: str | None,
         *,
-        graph_version: str = DEFAULT_GRAPH_VERSION,
-        page_id: str | None = None,
         ig_user_id: str | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
-        if not re.fullmatch(r"v\d+\.\d+", graph_version):
-            raise ValueError("graph_version must look like v22.0")
         self._access_token = access_token.strip() if access_token else ""
-        self._graph_version = graph_version
-        self._page_id = page_id.strip() if page_id else ""
         self._ig_user_id = ig_user_id.strip() if ig_user_id else ""
         self._transport = transport
 
@@ -288,6 +281,8 @@ class MetaGraphDMClient:
         if not self.enabled:
             logger.info("Instagram DM dry-run: outbound access token is not configured")
             return False
+        if not self._ig_user_id:
+            raise ValueError("IG_USER_ID is required to send Instagram DMs")
         if not recipient_id or not text.strip():
             raise ValueError("recipient_id and text must not be empty")
         if len(text.encode("utf-8")) > 1000:
@@ -305,35 +300,18 @@ class MetaGraphDMClient:
             page_token = self._access_token.startswith("EAA")
             token_type = "Page" if page_token else "IG"
             token_prefix = "EAA" if page_token else "non-EAA"
-            graph_host = (
-                "https://graph.facebook.com"
-                if page_token
-                else "https://graph.instagram.com"
-            )
-            if page_token:
-                if self._ig_user_id:
-                    endpoint_id = self._ig_user_id
-                    endpoint_id_source = "IG_USER_ID"
-                elif self._page_id:
-                    endpoint_id = self._page_id
-                    endpoint_id_source = "FACEBOOK_PAGE_ID"
-                else:
-                    endpoint_id = ""
-                    endpoint_id_source = "me"
-            else:
-                endpoint_id = self._ig_user_id
-                endpoint_id_source = "IG_USER_ID" if endpoint_id else "me"
             endpoint = (
-                f"{graph_host}/{self._graph_version}/"
-                f"{endpoint_id or 'me'}/messages"
+                f"https://graph.facebook.com/{DEFAULT_GRAPH_VERSION}/"
+                f"{self._ig_user_id}/messages"
             )
 
             async def post(url: str) -> httpx.Response:
                 logger.info(
-                    "Instagram DM send: endpoint=%s endpoint_id_source=%s "
-                    "recipient_id=%s token_type=%s token_prefix=%s reply_text=%s",
+                    "Instagram DM send: endpoint=%s endpoint_id_env_var=IG_USER_ID "
+                    "access_token_env_var=%s recipient_id=%s token_type=%s "
+                    "token_prefix=%s reply_text=%s",
                     url,
-                    endpoint_id_source,
+                    IG_ACCESS_TOKEN_ENV_VAR,
                     recipient_id,
                     token_type,
                     token_prefix,
@@ -606,13 +584,8 @@ def create_live_handlers(
         )
     elevenlabs_key = env.get("ELEVENLABS_API_KEY", "").strip()
     access_token = env.get(IG_ACCESS_TOKEN_ENV_VAR, "").strip()
-    page_id = env.get("FACEBOOK_PAGE_ID", "").strip()
-    graph_version = env.get("IG_GRAPH_VERSION", DEFAULT_GRAPH_VERSION).strip()
     voice_id = env.get("ELEVENLABS_VOICE_ID", "").strip()
-    ig_user_id = (
-        env.get("IG_USER_ID", "").strip()
-        or env.get("INSTAGRAM_USER_ID", "").strip()
-    )
+    ig_user_id = env.get("IG_USER_ID", "").strip()
     seasonal_config, event_override = load_seasonal_config(env)
     seasonal_guard = SeasonalGreetingGuard()
 
@@ -627,8 +600,6 @@ def create_live_handlers(
     ) if elevenlabs_key else None
     dm_client = MetaGraphDMClient(
         access_token,
-        graph_version=graph_version or DEFAULT_GRAPH_VERSION,
-        page_id=page_id,
         ig_user_id=ig_user_id,
     )
     sender = dm_client.send_text if dm_client.enabled else None
@@ -670,18 +641,11 @@ def create_live_burst_sender(
     """Create an optional Meta sender for rotating burst replies."""
     env = os.environ if environment is None else environment
     access_token = env.get(IG_ACCESS_TOKEN_ENV_VAR, "").strip()
-    page_id = env.get("FACEBOOK_PAGE_ID", "").strip()
-    ig_user_id = (
-        env.get("IG_USER_ID", "").strip()
-        or env.get("INSTAGRAM_USER_ID", "").strip()
-    )
-    graph_version = env.get("IG_GRAPH_VERSION", DEFAULT_GRAPH_VERSION).strip()
+    ig_user_id = env.get("IG_USER_ID", "").strip()
     if not access_token:
         return None
     return MetaGraphDMClient(
         access_token,
-        graph_version=graph_version or DEFAULT_GRAPH_VERSION,
-        page_id=page_id,
         ig_user_id=ig_user_id,
     ).send_text
 
