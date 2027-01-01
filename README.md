@@ -20,8 +20,9 @@ and optional Gemini, ElevenLabs, and Instagram Messaging integrations.
    to your API key. Set `ELEVENLABS_VOICE_ID` to enable synthesized voice
    replies. Instagram outbound messaging requires `IG_ACCESS_TOKEN` and
    `IG_USER_ID`; the sender always posts to
-   `https://graph.facebook.com/v22.0/{IG_USER_ID}/messages`, regardless of
-   token prefix. It does not fall back to `/me/messages` or another Graph host.
+   `https://graph.facebook.com/v22.0/{IG_USER_ID}/messages`, when the token
+   is a Page token. Tokens starting with `IG` (Instagram Login) use the same path
+   on `graph.instagram.com`. It does not fall back to `/me/messages`.
    Sender roles may be configured by numeric Instagram sender ID in the ignored
    `config/dm_profiles.local.json`; start from `config/dm_profiles.example.json`.
 4. Start the local webhook app:
