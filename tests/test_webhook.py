@@ -1183,6 +1183,11 @@ def test_meta_client_falls_back_to_facebook_after_instagram_401(
         assert request.url == (
             "https://graph.facebook.com/v22.0/123456789/messages"
         )
+        assert "token_type=IG" in caplog.text
+        assert (
+            "endpoint=https://graph.facebook.com/v22.0/123456789/messages "
+            "token_type=IG"
+        ) in caplog.text
         assert "error.code=190" in caplog.text
         assert "error.subcode=123" in caplog.text
         assert "Invalid token [REDACTED]" in caplog.text
@@ -1200,7 +1205,45 @@ def test_meta_client_falls_back_to_facebook_after_instagram_401(
     ]
 
 
-def test_eaa_token_uses_facebook_graph_with_same_token() -> None:
+def test_ig_user_id_prevents_facebook_me_fallback(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO)
+    calls: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(str(request.url))
+        assert request.headers["authorization"] == "Bearer ig-test"
+        if request.url.host == "graph.instagram.com":
+            return httpx.Response(401, json={"error": {"message": "expired"}})
+        assert request.url == (
+            "https://graph.facebook.com/v22.0/987654321/messages"
+        )
+        return httpx.Response(200, json={"message_id": "sent"})
+
+    client = MetaGraphDMClient(
+        "ig-test",
+        ig_user_id="987654321",
+        transport=httpx.MockTransport(handler),
+    )
+
+    assert asyncio.run(client.send_text("recipient-1", "DM reply")) is True
+    assert calls == [
+        "https://graph.instagram.com/v22.0/me/messages",
+        "https://graph.facebook.com/v22.0/987654321/messages",
+    ]
+    assert (
+        "endpoint=https://graph.facebook.com/v22.0/987654321/messages "
+        "token_type=IG"
+    ) in caplog.text
+    assert "https://graph.facebook.com/v22.0/me/messages" not in caplog.text
+
+
+def test_eaa_token_uses_facebook_graph_with_same_token(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO)
+
     async def handler(request: httpx.Request) -> httpx.Response:
         assert request.url == (
             "https://graph.facebook.com/v22.0/123456789/messages"
@@ -1214,23 +1257,27 @@ def test_eaa_token_uses_facebook_graph_with_same_token() -> None:
 
     client = MetaGraphDMClient(
         "EAA-test-token",
-        page_id="123456789",
+        ig_user_id="123456789",
         transport=httpx.MockTransport(handler),
     )
     assert asyncio.run(client.send_text("recipient-1", "DM reply")) is True
+    assert (
+        "endpoint=https://graph.facebook.com/v22.0/123456789/messages "
+        "token_type=Page"
+    ) in caplog.text
 
 
-def test_live_senders_use_configured_facebook_page_id(
+def test_live_senders_use_configured_graph_ids(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    sent_page_ids: list[str] = []
+    sent_graph_ids: list[tuple[str, str]] = []
 
     async def send_text(
         client: MetaGraphDMClient,
         _recipient_id: str,
         _text: str,
     ) -> bool:
-        sent_page_ids.append(client._page_id)
+        sent_graph_ids.append((client._page_id, client._ig_user_id))
         return True
 
     monkeypatch.setattr(MetaGraphDMClient, "send_text", send_text)
@@ -1243,20 +1290,29 @@ def test_live_senders_use_configured_facebook_page_id(
     )
 
     async def scenario() -> None:
-        environment = {
-            "IG_ACCESS_TOKEN": "test-token",
-            "FACEBOOK_PAGE_ID": "123456789",
-            "BOT_EVENT_OVERRIDE": "none",
-        }
-        text_handler, _ = create_live_handlers(environment)
-        burst_sender = create_live_burst_sender(environment)
-        assert burst_sender is not None
-        await text_handler(event, ())
-        await burst_sender("123456789", "burst reply")
+        for endpoint_config in (
+            {"FACEBOOK_PAGE_ID": "123456789"},
+            {"IG_USER_ID": "987654321"},
+        ):
+            environment = {
+                "IG_ACCESS_TOKEN": "test-token",
+                "BOT_EVENT_OVERRIDE": "none",
+                **endpoint_config,
+            }
+            text_handler, _ = create_live_handlers(environment)
+            burst_sender = create_live_burst_sender(environment)
+            assert burst_sender is not None
+            await text_handler(event, ())
+            await burst_sender("123456789", "burst reply")
 
     asyncio.run(scenario())
 
-    assert sent_page_ids == ["123456789", "123456789"]
+    assert sent_graph_ids == [
+        ("123456789", ""),
+        ("123456789", ""),
+        ("", "987654321"),
+        ("", "987654321"),
+    ]
 
 
 def test_profiles_are_resolved_in_webhook_and_saved_to_conversation_history(

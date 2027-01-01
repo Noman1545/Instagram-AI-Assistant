@@ -212,6 +212,7 @@ class MetaGraphDMClient:
         *,
         graph_version: str = DEFAULT_GRAPH_VERSION,
         page_id: str | None = None,
+        ig_user_id: str | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         if not re.fullmatch(r"v\d+\.\d+", graph_version):
@@ -219,6 +220,7 @@ class MetaGraphDMClient:
         self._access_token = access_token.strip() if access_token else ""
         self._graph_version = graph_version
         self._page_id = page_id.strip() if page_id else ""
+        self._ig_user_id = ig_user_id.strip() if ig_user_id else ""
         self._transport = transport
 
     @property
@@ -253,16 +255,24 @@ class MetaGraphDMClient:
             facebook_url = (
                 f"https://graph.facebook.com/{self._graph_version}/me/messages"
             )
-            if self._page_id:
+            endpoint_id = self._page_id or self._ig_user_id
+            if endpoint_id:
                 facebook_url = (
                     f"https://graph.facebook.com/{self._graph_version}/"
-                    f"{self._page_id}/messages"
+                    f"{endpoint_id}/messages"
                 )
 
+            page_token = self._access_token.startswith("EAA")
+            token_type = "Page" if page_token else "IG"
+
             async def post(url: str) -> httpx.Response:
+                logger.info(
+                    "Instagram DM request: endpoint=%s token_type=%s",
+                    url,
+                    token_type,
+                )
                 return await client.post(url, headers=headers, json=payload)
 
-            page_token = self._access_token.startswith("EAA")
             if page_token:
                 response = await post(facebook_url)
             else:
@@ -521,6 +531,10 @@ def create_live_handlers(
     page_id = env.get("FACEBOOK_PAGE_ID", "").strip()
     graph_version = env.get("IG_GRAPH_VERSION", DEFAULT_GRAPH_VERSION).strip()
     voice_id = env.get("ELEVENLABS_VOICE_ID", "").strip()
+    ig_user_id = (
+        env.get("IG_USER_ID", "").strip()
+        or env.get("INSTAGRAM_USER_ID", "").strip()
+    )
     seasonal_config, event_override = load_seasonal_config(env)
     seasonal_guard = SeasonalGreetingGuard()
 
@@ -537,6 +551,7 @@ def create_live_handlers(
         access_token,
         graph_version=graph_version or DEFAULT_GRAPH_VERSION,
         page_id=page_id,
+        ig_user_id=ig_user_id,
     )
     sender = dm_client.send_text if dm_client.enabled else None
 
@@ -578,6 +593,10 @@ def create_live_burst_sender(
     env = os.environ if environment is None else environment
     access_token = env.get(IG_ACCESS_TOKEN_ENV_VAR, "").strip()
     page_id = env.get("FACEBOOK_PAGE_ID", "").strip()
+    ig_user_id = (
+        env.get("IG_USER_ID", "").strip()
+        or env.get("INSTAGRAM_USER_ID", "").strip()
+    )
     graph_version = env.get("IG_GRAPH_VERSION", DEFAULT_GRAPH_VERSION).strip()
     if not access_token:
         return None
@@ -585,6 +604,7 @@ def create_live_burst_sender(
         access_token,
         graph_version=graph_version or DEFAULT_GRAPH_VERSION,
         page_id=page_id,
+        ig_user_id=ig_user_id,
     ).send_text
 
 

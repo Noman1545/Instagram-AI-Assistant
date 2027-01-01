@@ -21,9 +21,11 @@ and optional Gemini, ElevenLabs, and Instagram Messaging integrations.
    replies. Instagram outbound messaging needs a token with the required
    messaging access. The client uses
    `https://graph.instagram.com/{version}/me/messages` by default; Page tokens
-   beginning with `EAA` use Facebook Graph `/me/messages` directly. On Instagram
-   Graph 401, it logs the response and retries Facebook Graph `/me/messages` (or
-   `/{FACEBOOK_PAGE_ID}/messages` when a Page ID is configured).
+   beginning with `EAA` use Facebook Graph directly. On Instagram Graph 401, it
+   logs the response and retries Facebook Graph. For Facebook Graph requests,
+   `FACEBOOK_PAGE_ID` takes precedence; otherwise `IG_USER_ID` (or legacy
+   `INSTAGRAM_USER_ID`) selects `/{id}/messages`. It uses `/me/messages` only
+   when neither ID is configured.
    Sender roles may be configured by numeric Instagram sender ID in the ignored
    `config/dm_profiles.local.json`; start from `config/dm_profiles.example.json`.
 4. Start the local webhook app:
@@ -120,8 +122,8 @@ The default handlers do not send outbound DMs unless `IG_ACCESS_TOKEN` is set.
 With a configured token, generated or fallback text replies are sent to the
 Instagram-scoped sender ID through the Meta Graph `/me/messages` endpoint.
 Facebook Graph uses the Page selected by the Page access token (`/me/messages`)
-unless `FACEBOOK_PAGE_ID` is set. The recipient ID remains the sender's
-Instagram-scoped ID from the webhook.
+unless `FACEBOOK_PAGE_ID`, `IG_USER_ID`, or legacy `INSTAGRAM_USER_ID` is set.
+The recipient ID remains the sender's Instagram-scoped ID from the webhook.
 Only fixed role tone instructions are added to Gemini's system prompt. Resolved
 roles are stored with both messages in the PostgreSQL conversation history.
 
