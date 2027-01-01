@@ -347,6 +347,7 @@ def create_text_reply_handler(
     *,
     fallback: str = DEFAULT_REPLY,
     sensitive_values: Sequence[str] = (),
+    model: str | None = None,
 ) -> ReplyHandler:
     """Create a text handler with an explicit fallback for empty or failed replies."""
 
@@ -363,8 +364,17 @@ def create_text_reply_handler(
                 system_instruction=_system_instruction(event),
             )
         except Exception as error:
+            status = (
+                error.response.status_code
+                if isinstance(error, httpx.HTTPStatusError)
+                else "unavailable"
+            )
             logger.error(
-                "Text reply generation failed:\n%s",
+                "Text reply generation failed: exception_type=%s status=%s "
+                "model=%s\n%s",
+                type(error).__name__,
+                status,
+                model or "unavailable",
                 _format_redacted_exception(error, sensitive_values),
             )
             return fallback
@@ -380,6 +390,7 @@ def create_voice_reply_handler(
     *,
     fallback: str = DEFAULT_REPLY,
     sensitive_values: Sequence[str] = (),
+    model: str | None = None,
 ) -> ReplyHandler:
     """Create an STT-to-completion handler with optional speech synthesis."""
 
@@ -404,8 +415,17 @@ def create_voice_reply_handler(
                 return reply
             audio = await text_to_speech(reply)
         except Exception as error:
+            status = (
+                error.response.status_code
+                if isinstance(error, httpx.HTTPStatusError)
+                else "unavailable"
+            )
             logger.error(
-                "Voice reply generation failed:\n%s",
+                "Voice reply generation failed: exception_type=%s status=%s "
+                "model=%s\n%s",
+                type(error).__name__,
+                status,
+                model or "unavailable",
                 _format_redacted_exception(error, sensitive_values),
             )
             return fallback
@@ -519,6 +539,7 @@ def create_live_handlers(
             create_text_reply_handler(
                 completion,
                 sensitive_values=(gemini_key,),
+                model=gemini_model,
             ),
             seasonal_config,
             event_override,
@@ -533,6 +554,7 @@ def create_live_handlers(
                 completion,
                 voice.synthesize if voice is not None and voice_id else None,
                 sensitive_values=(gemini_key, elevenlabs_key),
+                model=gemini_model,
             ),
             seasonal_config,
             event_override,

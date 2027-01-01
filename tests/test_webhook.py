@@ -563,6 +563,47 @@ def test_text_reply_failure_logs_redacted_exception_details(
     assert marker not in caplog.text
 
 
+def test_gemini_http_failure_logs_status_and_model(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def failed_completion(
+        _prompt: str,
+        _history: Sequence[ConversationMessage],
+        *,
+        system_instruction: str,
+    ) -> str:
+        del _prompt, _history, system_instruction
+        request = httpx.Request(
+            "POST",
+            "https://generativelanguage.googleapis.com/v1beta/"
+            "models/gemini-test-model:generateContent",
+        )
+        response = httpx.Response(503, request=request)
+        raise httpx.HTTPStatusError(
+            "Gemini service unavailable",
+            request=request,
+            response=response,
+        )
+
+    handler = create_text_reply_handler(
+        failed_completion,
+        model="gemini-test-model",
+    )
+    event = IncomingMessageEvent(
+        session_id="ig:sender-1",
+        sender_id="sender-1",
+        message_id="gemini-503",
+        kind="text",
+        text="hello",
+    )
+
+    assert asyncio.run(handler(event, ())) == FALLBACK_REPLY
+    assert "exception_type=HTTPStatusError" in caplog.text
+    assert "status=503" in caplog.text
+    assert "model=gemini-test-model" in caplog.text
+    assert "Gemini service unavailable" in caplog.text
+
+
 def test_duplicate_fallback_events_send_only_once() -> None:
     sent_replies: list[str] = []
 
