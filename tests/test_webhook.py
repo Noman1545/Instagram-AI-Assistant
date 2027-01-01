@@ -1202,18 +1202,25 @@ def test_meta_error_response_body_is_truncated_to_500_chars(
     body = '{"debug":"' + ("x" * 700) + '"}'
 
     async def handler(request: httpx.Request) -> httpx.Response:
-        assert request.url == "https://graph.facebook.com/v22.0/me/messages"
+        assert (
+            request.url
+            == "https://graph.facebook.com/v22.0/987654321/messages"
+        )
         return httpx.Response(503, text=body)
 
     client = MetaGraphDMClient(
         "EAA-test-token",
+        ig_user_id="987654321",
         transport=httpx.MockTransport(handler),
     )
     with pytest.raises(httpx.HTTPStatusError):
         asyncio.run(client.send_text("recipient-1", "DM reply"))
 
     assert "status_code=503" in caplog.text
-    assert "request_url=https://graph.facebook.com/v22.0/me/messages" in caplog.text
+    assert (
+        "request_url=https://graph.facebook.com/v22.0/987654321/messages"
+        in caplog.text
+    )
     assert f"response_body={body[:497]}..." in caplog.text
     assert body not in caplog.text
 
@@ -1269,7 +1276,7 @@ def test_eaa_token_uses_facebook_graph_with_same_token(
 
     async def handler(request: httpx.Request) -> httpx.Response:
         assert request.url == (
-            "https://graph.facebook.com/v22.0/me/messages"
+            "https://graph.facebook.com/v22.0/123456789/messages"
         )
         assert request.headers["authorization"] == "Bearer EAA-test-token"
         assert json.loads(request.content) == {
@@ -1280,16 +1287,17 @@ def test_eaa_token_uses_facebook_graph_with_same_token(
 
     client = MetaGraphDMClient(
         "EAA-test-token",
+        page_id="555555555",
         ig_user_id="123456789",
         transport=httpx.MockTransport(handler),
     )
     assert asyncio.run(client.send_text("recipient-1", "DM reply")) is True
     assert (
-        "endpoint=https://graph.facebook.com/v22.0/me/messages "
+        "endpoint=https://graph.facebook.com/v22.0/123456789/messages "
         "recipient_id=recipient-1 token_type=Page token_prefix=EAA "
         "reply_text=DM reply"
     ) in caplog.text
-    assert "https://graph.facebook.com/v22.0/123456789/messages" not in caplog.text
+    assert "https://graph.facebook.com/v22.0/me/messages" not in caplog.text
 
 
 def test_live_senders_use_configured_graph_ids(

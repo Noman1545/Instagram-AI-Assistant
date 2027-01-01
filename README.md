@@ -23,9 +23,10 @@ and optional Gemini, ElevenLabs, and Instagram Messaging integrations.
    `https://graph.instagram.com/{version}/me/messages` for Instagram User
    tokens, or `https://graph.facebook.com/{version}/me/messages` for Page tokens
    beginning with `EAA`. `IG_USER_ID` (or legacy `INSTAGRAM_USER_ID`) selects
-   the Instagram Graph `/{id}/messages` endpoint; `FACEBOOK_PAGE_ID` selects
-   the Facebook Graph `/{id}/messages` endpoint. The token type determines the
-   host and matching ID; it does not fall back across Graph APIs.
+   the Instagram Graph `/{id}/messages` endpoint and takes precedence for the
+   Facebook Graph `/{id}/messages` endpoint. `FACEBOOK_PAGE_ID` is used for
+   Facebook Graph only when no Instagram ID is configured. The token type
+   determines the host; it does not fall back across Graph APIs.
    Sender roles may be configured by numeric Instagram sender ID in the ignored
    `config/dm_profiles.local.json`; start from `config/dm_profiles.example.json`.
 4. Start the local webhook app:

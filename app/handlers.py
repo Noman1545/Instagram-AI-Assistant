@@ -310,7 +310,10 @@ class MetaGraphDMClient:
                 if page_token
                 else "https://graph.instagram.com"
             )
-            endpoint_id = self._page_id if page_token else self._ig_user_id
+            if page_token:
+                endpoint_id = self._ig_user_id or self._page_id
+            else:
+                endpoint_id = self._ig_user_id
             endpoint = (
                 f"{graph_host}/{self._graph_version}/"
                 f"{endpoint_id or 'me'}/messages"
