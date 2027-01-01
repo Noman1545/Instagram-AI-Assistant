@@ -238,34 +238,62 @@ class MetaGraphDMClient:
             transport=self._transport,
             timeout=20.0,
         ) as client:
-            response = await client.post(
-                f"https://graph.instagram.com/{self._graph_version}/"
-                f"{self._ig_user_id or 'me'}/messages",
-                headers={"Authorization": f"Bearer {self._access_token}"},
-                json={
-                    "recipient": {"id": recipient_id},
-                    "message": {"text": text},
-                },
+            headers = {"Authorization": f"Bearer {self._access_token}"}
+            payload = {
+                "recipient": {"id": recipient_id},
+                "message": {"text": text},
+            }
+            facebook_url = (
+                f"https://graph.facebook.com/{self._graph_version}/"
+                f"{self._ig_user_id}/messages"
             )
-            response_body = response.text.replace(
-                self._access_token,
-                "[REDACTED]",
-            )
-            if response.status_code == 401:
-                logger.error(
-                    "Instagram API authentication response: status=%s body=%s",
-                    response.status_code,
-                    response_body,
+
+            async def post(url: str) -> httpx.Response:
+                return await client.post(url, headers=headers, json=payload)
+
+            page_token = self._access_token.startswith("EAA")
+            if page_token and not self._ig_user_id:
+                raise ValueError(
+                    "IG_USER_ID or INSTAGRAM_USER_ID is required for EAA tokens"
                 )
+            if page_token:
+                response = await post(facebook_url)
             else:
-                log_response = logger.error if response.is_error else logger.info
-                log_response(
-                    "Instagram API response: status=%s body=%s",
-                    response.status_code,
-                    response_body,
+                response = await post(
+                    f"https://graph.instagram.com/{self._graph_version}/me/messages"
                 )
+
+            _log_meta_response(response, self._access_token)
+            if response.status_code == 401 and not page_token and self._ig_user_id:
+                response = await post(facebook_url)
+                _log_meta_response(response, self._access_token)
             response.raise_for_status()
         return True
+
+
+def _log_meta_response(response: httpx.Response, access_token: str) -> None:
+    response_body = response.text.replace(access_token, "[REDACTED]")
+    if response.status_code == 401:
+        try:
+            response_json = response.json()
+        except ValueError:
+            response_json = None
+        error = response_json.get("error") if isinstance(response_json, Mapping) else None
+        error_code = error.get("code") if isinstance(error, Mapping) else None
+        logger.error(
+            "Instagram API authentication response: status=%s error.code=%s body=%s",
+            response.status_code,
+            error_code if error_code is not None else "unavailable",
+            response_body,
+        )
+        return
+
+    log_response = logger.error if response.is_error else logger.info
+    log_response(
+        "Instagram API response: status=%s body=%s",
+        response.status_code,
+        response_body,
+    )
 
 
 def create_text_reply_handler(
@@ -402,7 +430,10 @@ def create_live_handlers(
     gemini_model = env.get("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip()
     elevenlabs_key = env.get("ELEVENLABS_API_KEY", "").strip()
     access_token = env.get(IG_ACCESS_TOKEN_ENV_VAR, "").strip()
-    ig_user_id = env.get("IG_USER_ID", "").strip()
+    ig_user_id = (
+        env.get("IG_USER_ID", "").strip()
+        or env.get("INSTAGRAM_USER_ID", "").strip()
+    )
     graph_version = env.get("IG_GRAPH_VERSION", DEFAULT_GRAPH_VERSION).strip()
     voice_id = env.get("ELEVENLABS_VOICE_ID", "").strip()
     seasonal_config, event_override = load_seasonal_config(env)
@@ -455,7 +486,10 @@ def create_live_burst_sender(
     """Create an optional Meta sender for rotating burst replies."""
     env = os.environ if environment is None else environment
     access_token = env.get(IG_ACCESS_TOKEN_ENV_VAR, "").strip()
-    ig_user_id = env.get("IG_USER_ID", "").strip()
+    ig_user_id = (
+        env.get("IG_USER_ID", "").strip()
+        or env.get("INSTAGRAM_USER_ID", "").strip()
+    )
     graph_version = env.get("IG_GRAPH_VERSION", DEFAULT_GRAPH_VERSION).strip()
     if not access_token:
         return None

@@ -21,7 +21,9 @@ and optional Gemini, ElevenLabs, and Instagram Messaging integrations.
    replies. Instagram outbound messaging needs a token with the required
    messaging access.
    The client uses `https://graph.instagram.com/{version}/me/messages` by default;
-   set `IG_USER_ID` to use the explicit Instagram user ID endpoint instead.
+   on a 401 it logs the response and retries through Facebook Graph with
+   `IG_USER_ID` (or `INSTAGRAM_USER_ID`). Tokens beginning with `EAA` use the
+   Facebook Graph endpoint directly.
    Sender roles may be configured by numeric Instagram sender ID in the ignored
    `config/dm_profiles.local.json`; start from `config/dm_profiles.example.json`.
 4. Start the local webhook app:
