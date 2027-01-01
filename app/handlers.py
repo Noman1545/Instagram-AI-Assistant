@@ -31,6 +31,7 @@ FALLBACK_REPLY = "I couldn't reply just now. Please try again in a little while.
 DEFAULT_REPLY = FALLBACK_REPLY
 DEFAULT_GRAPH_VERSION = "v22.0"
 DEFAULT_GEMINI_MODEL = "gemini-3.6-flash"
+IG_ACCESS_TOKEN_ENV_VAR = "IG_ACCESS_TOKEN"
 SYSTEM_PROMPT = (
     "You are Noman's Instagram DM assistant: reply briefly in a witty, warm mix "
     "of Roman Urdu and English, always kind and never rude, toxic, or offensive.\n"
@@ -219,6 +220,12 @@ class MetaGraphDMClient:
 
     async def send_text(self, recipient_id: str, text: str) -> bool:
         """Send a DM when configured; return false in local dry-run mode."""
+        logger.info(
+            "Instagram sender credential: env_var=%s set=%s length=%d token=[REDACTED]",
+            IG_ACCESS_TOKEN_ENV_VAR,
+            bool(self._access_token),
+            len(self._access_token),
+        )
         if not self.enabled:
             logger.info("Instagram DM dry-run: outbound access token is not configured")
             return False
@@ -240,12 +247,23 @@ class MetaGraphDMClient:
                     "message": {"text": text},
                 },
             )
-            log_response = logger.error if response.is_error else logger.info
-            log_response(
-                "Instagram API response: status=%s body=%s",
-                response.status_code,
-                response.text.replace(self._access_token, "[REDACTED]"),
+            response_body = response.text.replace(
+                self._access_token,
+                "[REDACTED]",
             )
+            if response.status_code == 401:
+                logger.error(
+                    "Instagram API authentication response: status=%s body=%s",
+                    response.status_code,
+                    response_body,
+                )
+            else:
+                log_response = logger.error if response.is_error else logger.info
+                log_response(
+                    "Instagram API response: status=%s body=%s",
+                    response.status_code,
+                    response_body,
+                )
             response.raise_for_status()
         return True
 
@@ -383,7 +401,7 @@ def create_live_handlers(
     gemini_key = env.get("GEMINI_API_KEY", "").strip()
     gemini_model = env.get("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip()
     elevenlabs_key = env.get("ELEVENLABS_API_KEY", "").strip()
-    access_token = env.get("IG_ACCESS_TOKEN", "").strip()
+    access_token = env.get(IG_ACCESS_TOKEN_ENV_VAR, "").strip()
     ig_user_id = env.get("IG_USER_ID", "").strip()
     graph_version = env.get("IG_GRAPH_VERSION", DEFAULT_GRAPH_VERSION).strip()
     voice_id = env.get("ELEVENLABS_VOICE_ID", "").strip()
@@ -436,7 +454,7 @@ def create_live_burst_sender(
 ) -> MessageSender | None:
     """Create an optional Meta sender for rotating burst replies."""
     env = os.environ if environment is None else environment
-    access_token = env.get("IG_ACCESS_TOKEN", "").strip()
+    access_token = env.get(IG_ACCESS_TOKEN_ENV_VAR, "").strip()
     ig_user_id = env.get("IG_USER_ID", "").strip()
     graph_version = env.get("IG_GRAPH_VERSION", DEFAULT_GRAPH_VERSION).strip()
     if not access_token:

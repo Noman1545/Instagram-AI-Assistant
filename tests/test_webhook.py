@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+import logging
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -774,27 +775,26 @@ def test_gemini_and_meta_clients_use_expected_api_requests() -> None:
     asyncio.run(scenario())
 
 
-def test_meta_client_uses_configured_ig_user_id_and_redacts_token_in_error_log(
+def test_meta_client_logs_401_response_and_redacts_access_token(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    caplog.set_level(logging.INFO)
+
     async def scenario() -> None:
         async def handler(request: httpx.Request) -> httpx.Response:
-            assert request.url == (
-                "https://graph.instagram.com/v22.0/123456789/messages"
-            )
+            assert request.url == "https://graph.instagram.com/v22.0/me/messages"
             assert request.headers["authorization"] == "Bearer ig-test"
             assert json.loads(request.content) == {
                 "recipient": {"id": "recipient-1"},
                 "message": {"text": "DM reply"},
             }
             return httpx.Response(
-                400,
-                text="Invalid token ig-test; check the request",
+                401,
+                json={"error": {"message": "Invalid token ig-test"}},
             )
 
         client = MetaGraphDMClient(
             "ig-test",
-            ig_user_id="123456789",
             transport=httpx.MockTransport(handler),
         )
         with pytest.raises(httpx.HTTPStatusError):
@@ -802,8 +802,10 @@ def test_meta_client_uses_configured_ig_user_id_and_redacts_token_in_error_log(
 
     asyncio.run(scenario())
 
-    assert "status=400" in caplog.text
-    assert "Invalid token [REDACTED]" in caplog.text
+    assert "env_var=IG_ACCESS_TOKEN set=True length=7" in caplog.text
+    assert "token=[REDACTED]" in caplog.text
+    assert "status=401" in caplog.text
+    assert '{"error":{"message":"Invalid token [REDACTED]"}}' in caplog.text
     assert "ig-test" not in caplog.text
 
 
