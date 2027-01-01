@@ -43,7 +43,13 @@ SYSTEM_PROMPT = (
     "You are Noman's Instagram DM assistant: reply briefly in a witty, warm mix "
     "of Roman Urdu and English, always kind and never rude, toxic, or offensive.\n"
     "For serious, urgent, or unclear DMs, skip jokes and answer directly, "
-    "helpfully, and calmly."
+    "helpfully, and calmly.\n"
+    "Never repeat an earlier reply from this chat; vary openings, jokes and "
+    "emojis.\n"
+    "If the user asks to be roasted, give a light, friendly roast that avoids "
+    "looks, family, religion and other sensitive topics.\n"
+    "If the user wants Truth or Dare, play it with fresh, safe and friendly "
+    "questions and dares."
 )
 MAX_AUDIO_BYTES = 25 * 1024 * 1024
 TRUSTED_AUDIO_HOSTS = ("cdninstagram.com", "fbcdn.net", "fbsbx.com")
@@ -300,8 +306,14 @@ class MetaGraphDMClient:
             page_token = self._access_token.startswith("EAA")
             token_type = "Page" if page_token else "IG"
             token_prefix = "EAA" if page_token else "non-EAA"
+            # Instagram Login tokens (IG...) only work on graph.instagram.com.
+            host = (
+                "graph.instagram.com"
+                if self._access_token.startswith("IG")
+                else "graph.facebook.com"
+            )
             endpoint = (
-                f"https://graph.facebook.com/{DEFAULT_GRAPH_VERSION}/"
+                f"https://{host}/{DEFAULT_GRAPH_VERSION}/"
                 f"{self._ig_user_id}/messages"
             )
 
@@ -309,13 +321,13 @@ class MetaGraphDMClient:
                 logger.info(
                     "Instagram DM send: endpoint=%s endpoint_id_env_var=IG_USER_ID "
                     "access_token_env_var=%s recipient_id=%s token_type=%s "
-                    "token_prefix=%s reply_text=%s",
+                    "token_prefix=%s reply_length=%d",
                     url,
                     IG_ACCESS_TOKEN_ENV_VAR,
                     recipient_id,
                     token_type,
                     token_prefix,
-                    redact_sensitive_text(text, (self._access_token,)),
+                    len(text),
                 )
                 return await client.post(url, headers=headers, json=payload)
 
@@ -327,7 +339,7 @@ class MetaGraphDMClient:
 
 def _log_meta_response(response: httpx.Response, access_token: str) -> None:
     request_url, response_body = format_http_response(response, (access_token,))
-    if response.status_code in {400, 401}:
+    if response.is_error:
         try:
             response_json = response.json()
         except ValueError:
@@ -340,9 +352,12 @@ def _log_meta_response(response: httpx.Response, access_token: str) -> None:
             else None
         )
         error_message = error.get("message") if isinstance(error, Mapping) else None
+        fbtrace_id = error.get("fbtrace_id") if isinstance(error, Mapping) else None
         logger.error(
             "Instagram API error: status_code=%s request_url=%s "
-            "error.code=%s error.subcode=%s error.message=%s response_body=%s",
+            "error.code=%s error.subcode=%s error.message=%s response_body=%s "
+            "fbtrace_id=%s endpoint_id_env_var=IG_USER_ID "
+            "access_token_env_var=IG_ACCESS_TOKEN",
             response.status_code,
             request_url,
             error_code if error_code is not None else "unavailable",
@@ -356,6 +371,7 @@ def _log_meta_response(response: httpx.Response, access_token: str) -> None:
                 )
             ),
             response_body,
+            redact_sensitive_text(str(fbtrace_id or "unavailable"), (access_token,)),
         )
         return
 
@@ -428,6 +444,12 @@ def create_text_reply_handler(
         history: Sequence[ConversationMessage],
     ) -> str:
         if completion is None or event.text is None or not event.text.strip():
+            logger.warning(
+                "LLM skipped: configured=%s has_text=%s model=%s",
+                completion is not None,
+                bool(event.text and event.text.strip()),
+                model or "unavailable",
+            )
             return fallback
         try:
             reply = await completion(
@@ -443,7 +465,14 @@ def create_text_reply_handler(
                 sensitive_values,
             )
             return fallback
-        return reply if reply and reply.strip() else fallback
+        non_empty = bool(reply and reply.strip())
+        logger.info(
+            "LLM result: non_empty=%s reply_length=%d model=%s",
+            non_empty,
+            len(reply or ""),
+            model or "unavailable",
+        )
+        return reply if non_empty else fallback
 
     return handle
 
@@ -566,9 +595,9 @@ def create_live_handlers(
 ) -> tuple[ReplyHandler, ReplyHandler]:
     """Build environment-configured handlers with no-network defaults."""
     env = os.environ if environment is None else environment
-    gemini_key = env.get(GEMINI_API_KEY_ENV_VAR, "").strip()
+    gemini_key = env.get(GEMINI_API_KEY_ENV_VAR, "").strip().strip("\"'").strip()
     gemini_model = (
-        env.get("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip()
+        env.get("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip().strip("\"'").strip()
         or DEFAULT_GEMINI_MODEL
     )
     if gemini_key:
@@ -582,10 +611,10 @@ def create_live_handlers(
             "Gemini disabled: api_key_env=%s set=False; fallback replies are active",
             GEMINI_API_KEY_ENV_VAR,
         )
-    elevenlabs_key = env.get("ELEVENLABS_API_KEY", "").strip()
-    access_token = env.get(IG_ACCESS_TOKEN_ENV_VAR, "").strip()
-    voice_id = env.get("ELEVENLABS_VOICE_ID", "").strip()
-    ig_user_id = env.get("IG_USER_ID", "").strip()
+    elevenlabs_key = env.get("ELEVENLABS_API_KEY", "").strip().strip("\"'").strip()
+    access_token = env.get(IG_ACCESS_TOKEN_ENV_VAR, "").strip().strip("\"'").strip()
+    voice_id = env.get("ELEVENLABS_VOICE_ID", "").strip().strip("\"'").strip()
+    ig_user_id = env.get("IG_USER_ID", "").strip().strip("\"'").strip()
     seasonal_config, event_override = load_seasonal_config(env)
     seasonal_guard = SeasonalGreetingGuard()
 
@@ -640,8 +669,8 @@ def create_live_burst_sender(
 ) -> MessageSender | None:
     """Create an optional Meta sender for rotating burst replies."""
     env = os.environ if environment is None else environment
-    access_token = env.get(IG_ACCESS_TOKEN_ENV_VAR, "").strip()
-    ig_user_id = env.get("IG_USER_ID", "").strip()
+    access_token = env.get(IG_ACCESS_TOKEN_ENV_VAR, "").strip().strip("\"'").strip()
+    ig_user_id = env.get("IG_USER_ID", "").strip().strip("\"'").strip()
     if not access_token:
         return None
     return MetaGraphDMClient(

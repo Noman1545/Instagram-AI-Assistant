@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Sequence
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -13,6 +14,7 @@ _SECRET_ENV_VARS = (
     "IG_VERIFY_TOKEN",
     "ELEVENLABS_API_KEY",
     "DATABASE_URL",
+    "CONTROL_PASSWORD",
 )
 _MAX_RESPONSE_LOG_LENGTH = 500
 
@@ -62,6 +64,11 @@ def format_http_response(
         extra_secrets,
     )
     response_body = redact_sensitive_text(response.text, extra_secrets)
+    response_body = re.sub(
+        r'("(?:message_id|mid)"\s*:\s*")[^"]*(")',
+        r"\1[REDACTED]\2",
+        response_body,
+    )
     response_body = truncate_log_text(response_body)
     return request_url, response_body
 

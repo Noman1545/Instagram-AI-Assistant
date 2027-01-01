@@ -18,6 +18,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import PlainTextResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from app.control import ChatControl, create_control_router
 from app.http_logging import format_http_status_error
 from app.profiles import ProfileRole, SenderProfile, SenderProfileResolver
 
@@ -127,6 +128,9 @@ def extract_message_events(
             sender = item.get("sender")
             if not isinstance(message, Mapping) or not isinstance(sender, Mapping):
                 continue
+            # Our own outgoing messages come back as echoes; never answer them.
+            if message.get("is_echo") is True:
+                continue
             sender_id = sender.get("id")
             message_id = message.get("mid")
             if not isinstance(sender_id, str) or not sender_id:
@@ -197,6 +201,27 @@ def extract_message_events(
     return events
 
 
+def extract_owner_commands(
+    payload: Mapping[str, object],
+) -> list[tuple[str, str]]:
+    """Find /stop and /start typed by the account owner inside a chat."""
+    commands: list[tuple[str, str]] = []
+    for entry in payload.get("entry", []):
+        for item in entry.get("messaging", []):
+            message = item.get("message")
+            recipient = item.get("recipient")
+            if not isinstance(message, Mapping) or not isinstance(recipient, Mapping):
+                continue
+            text = message.get("text")
+            friend_id = recipient.get("id")
+            if message.get("is_echo") is not True or not isinstance(text, str):
+                continue
+            command = text.strip().lower()
+            if command in {"/stop", "/start"} and isinstance(friend_id, str):
+                commands.append((command, friend_id))
+    return commands
+
+
 def create_app(
     router: EventDispatcher | None = None,
     profile_resolver: ProfileResolver | None = None,
@@ -253,17 +278,29 @@ def create_app(
                 burst_reply_sender=burst_reply_sender,
             )
 
+    control = ChatControl(database_url if initialize_database else "")
+
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncGenerator[None]:
         if initialize_database:
             from app.postgres_stores import initialize_postgres_tables
 
             await initialize_postgres_tables(database_url)
+            await control.initialize()
         yield
 
     app = FastAPI(lifespan=lifespan)
     app.add_middleware(RedactWebhookQueryStringMiddleware)
     app.state.router = router
+    app.include_router(
+        create_control_router(control, _clean_env_value("CONTROL_PASSWORD"))
+    )
+    # Private pause list set in hosting variables; invisible to the other person.
+    always_paused = {
+        value.strip()
+        for value in _clean_env_value("PAUSED_SENDER_IDS").split(",")
+        if value.strip()
+    }
 
     @app.get("/webhook/instagram", response_class=PlainTextResponse)
     async def verify_webhook(
@@ -306,8 +343,17 @@ def create_app(
             ) from error
         counts = {"processed": 0, "duplicate": 0, "unsupported": 0, "failed": 0}
         event_router: EventDispatcher = request.app.state.router
+        for command, friend_id in extract_owner_commands(payload):
+            await control.set_paused(friend_id, command == "/stop")
+            logger.info("Owner command applied: command=%s", command)
         for event in events:
             try:
+                await control.record(event.sender_id, event.text)
+                if event.sender_id in always_paused or await control.is_paused(
+                    event.sender_id
+                ):
+                    counts["unsupported"] += 1
+                    continue
                 profile = profile_resolver.resolve(event.sender_id)
                 event = dataclass_replace(
                     event,
