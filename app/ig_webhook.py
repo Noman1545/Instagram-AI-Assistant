@@ -302,17 +302,26 @@ def create_app(
                 status_code=400,
                 detail="Invalid webhook event structure",
             ) from error
-        counts = {"processed": 0, "duplicate": 0, "unsupported": 0}
+        counts = {"processed": 0, "duplicate": 0, "unsupported": 0, "failed": 0}
         event_router: EventDispatcher = request.app.state.router
         for event in events:
-            profile = profile_resolver.resolve(event.sender_id)
-            event = dataclass_replace(
-                event,
-                profile_role=profile.role,
-                tone_instruction=profile.tone_instruction,
-            )
-            result = await event_router.handle_event(event)
-            counts[result.status] += 1
+            try:
+                profile = profile_resolver.resolve(event.sender_id)
+                event = dataclass_replace(
+                    event,
+                    profile_role=profile.role,
+                    tone_instruction=profile.tone_instruction,
+                )
+                result = await event_router.handle_event(event)
+                counts[result.status] += 1
+            except Exception as error:
+                logger.error(
+                    "Instagram webhook event failed; acknowledging delivery: "
+                    "message_id=%s exception_type=%s",
+                    event.message_id,
+                    type(error).__name__,
+                )
+                counts["failed"] += 1
         return {
             "status": "ok",
             "received": len(events),

@@ -228,17 +228,99 @@ def test_signed_webhook_dispatches_all_kinds_and_deduplicates(
         assert first.json() == {
             "status": "ok",
             "received": 3,
-            "results": {"processed": 2, "duplicate": 0, "unsupported": 1},
+            "results": {
+                "processed": 2,
+                "duplicate": 0,
+                "unsupported": 1,
+                "failed": 0,
+            },
         }
         assert retry.status_code == 200
         assert retry.json()["results"] == {
             "processed": 0,
             "duplicate": 3,
             "unsupported": 0,
+            "failed": 0,
         }
         assert received == ["text", "audio"]
 
     asyncio.run(scenario())
+
+
+def test_webhook_acknowledges_event_failure_and_continues_batch(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setenv("IG_APP_SECRET", APP_SECRET)
+    handled_ids: list[str] = []
+
+    async def text_handler(
+        event: IncomingMessageEvent,
+        _history: Sequence[ConversationMessage],
+    ) -> str:
+        handled_ids.append(event.message_id)
+        if event.message_id == "fails":
+            raise RuntimeError("handler unavailable")
+        return "reply"
+
+    async def voice_handler(
+        _event: IncomingMessageEvent,
+        _history: Sequence[ConversationMessage],
+    ) -> str:
+        return "voice reply"
+
+    app = create_app(
+        router=EventRouter(
+            text_handler=text_handler,
+            voice_handler=voice_handler,
+        )
+    )
+    payload = {
+        "entry": [
+            {
+                "messaging": [
+                    {
+                        "sender": {"id": "sender-1"},
+                        "message": {"mid": "fails", "text": "first"},
+                    },
+                    {
+                        "sender": {"id": "sender-2"},
+                        "message": {"mid": "succeeds", "text": "second"},
+                    },
+                ]
+            }
+        ]
+    }
+    body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+
+    async def scenario() -> httpx.Response:
+        transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url="http://testserver",
+        ) as client:
+            return await client.post(
+                "/webhook/instagram",
+                content=body,
+                headers=signed_headers(body),
+            )
+
+    response = asyncio.run(scenario())
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "status": "ok",
+        "received": 2,
+        "results": {
+            "processed": 1,
+            "duplicate": 0,
+            "unsupported": 0,
+            "failed": 1,
+        },
+    }
+    assert handled_ids == ["fails", "succeeds"]
+    assert "message_id=fails exception_type=RuntimeError" in caplog.text
+    assert "handler unavailable" not in caplog.text
 
 
 def test_reel_burst_replies_once_rotates_and_obeys_cooldown(
@@ -338,17 +420,20 @@ def test_reel_burst_replies_once_rotates_and_obeys_cooldown(
             "processed": 1,
             "duplicate": 0,
             "unsupported": 3,
+            "failed": 0,
         }
         assert duplicate["results"] == {
             "processed": 0,
             "duplicate": 4,
             "unsupported": 0,
+            "failed": 0,
         }
         assert second["results"]["processed"] == 1
         assert cooldown["results"] == {
             "processed": 0,
             "duplicate": 0,
             "unsupported": 4,
+            "failed": 0,
         }
         assert len(sent_replies) == 2
         assert sent_replies[0] == REEL_BURST_REPLIES["friend"][0]
