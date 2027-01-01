@@ -575,6 +575,20 @@ def test_new_year_seasonal_greeting_triggers_during_configured_window(
     )
 
 
+def test_missing_configured_seasonal_file_falls_back_to_example(
+    tmp_path: Path,
+) -> None:
+    config, override = load_seasonal_config(
+        {"BOT_SEASONAL_CONFIG": str(tmp_path / "seasonal_events.local.json")},
+        default_path=Path(__file__).parents[1]
+        / "config"
+        / "seasonal_events.example.json",
+    )
+
+    assert "new_year" in config.events
+    assert override == "auto"
+
+
 def test_manual_ramadan_override_switches_event_without_sighting_date(
     tmp_path: Path,
 ) -> None:

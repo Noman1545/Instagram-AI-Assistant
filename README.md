@@ -1,3 +1,9 @@
+---
+title: Instagram AI Assistant
+sdk: docker
+app_port: 7860
+---
+
 # Instagram AI Assistant
 
 FastAPI webhook receiver with duplicate-delivery protection, conversation memory,
@@ -20,10 +26,50 @@ and optional Gemini, ElevenLabs, and Instagram Messaging integrations.
    uv run --env-file .env fastapi dev app/ig_webhook.py
    ```
 
+## Docker and Hugging Face Spaces
+
+Use the Docker SDK and the repository-root `Dockerfile`. Configure Space secrets
+for `IG_VERIFY_TOKEN`, `IG_APP_SECRET`, and `DATABASE_URL`; add
+`GEMINI_API_KEY` and `IG_ACCESS_TOKEN` to enable generated replies and outbound
+Instagram messages. Do not copy local `.env` or `*.local.json` files into the
+image. The container listens on port 7860. Missing optional profile and seasonal
+local files use the default profile and checked-in seasonal example.
+
 When `DATABASE_URL` is configured, app startup initializes the PostgreSQL tables
 and uses PostgreSQL idempotency and conversation stores. Without it, the app
 uses in-memory stores for local dry runs. `create_app(router=...)` can still
 receive an explicit router for tests or custom deployments.
+
+## Local webhook test with Cloudflare Tunnel
+
+The webhook GET verification and POST handler are both mounted at
+`/webhook/instagram`. Start the local server from the repository root:
+
+```powershell
+$env:IG_ACCESS_TOKEN = ''
+$env:BOT_EVENT_OVERRIDE = 'none'
+uv run --env-file .env uvicorn app.ig_webhook:app --host 127.0.0.1 --port 8000
+```
+
+Blanking `IG_ACCESS_TOKEN` in this PowerShell process prevents test requests from
+sending real Instagram DMs; it does not edit `.env`. The app still uses the
+Gemini key and Neon `DATABASE_URL` from `.env`. `BOT_EVENT_OVERRIDE=none` makes
+the test use the normal reply handler instead of a seasonal greeting.
+
+In another terminal, install `cloudflared` if needed (`winget install --id
+Cloudflare.cloudflared -e` on Windows), then start a temporary HTTPS tunnel:
+
+```powershell
+cloudflared tunnel --url http://127.0.0.1:8000
+```
+
+Use the printed HTTPS URL followed by `/webhook/instagram` as the Meta callback
+URL. The tunnel remains available only while its process is running. Keep
+`IG_VERIFY_TOKEN` and `IG_APP_SECRET` configured in `.env`; send a sample POST
+with an `X-Hub-Signature-256` HMAC-SHA256 header calculated over the exact raw
+JSON request body. With `DATABASE_URL` set, check the
+`instagram_conversation_messages` and `instagram_message_idempotency` tables for
+the processed test turn.
 
 Copy `config/dm_profiles.example.json` to the ignored
 `config/dm_profiles.local.json`, then map numeric sender IDs to `friend`,

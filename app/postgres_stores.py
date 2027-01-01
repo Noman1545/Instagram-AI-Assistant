@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
+from typing import TypeVar
 
 from psycopg import Connection, connect
 
@@ -89,7 +90,10 @@ CREATE TABLE IF NOT EXISTS instagram_reel_burst_log (
 """
 
 
-def _with_connection[Result](
+Result = TypeVar("Result")
+
+
+def _with_connection(
     dsn: str,
     operation: Callable[[Connection[object]], Result],
 ) -> Result:
@@ -97,7 +101,7 @@ def _with_connection[Result](
         return operation(connection)
 
 
-async def _run_db[Result](
+async def _run_db(
     dsn: str,
     operation: Callable[[Connection[object]], Result],
 ) -> Result:

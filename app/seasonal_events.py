@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -17,6 +18,7 @@ if TYPE_CHECKING:
 DEFAULT_SEASONAL_CONFIG = Path("config/seasonal_events.example.json")
 LOCAL_SEASONAL_CONFIG = Path("config/seasonal_events.local.json")
 PROFILE_ROLES = ("friend", "bestie", "gf", "default")
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -94,7 +96,19 @@ def load_seasonal_config(
     else:
         path = default_path
 
-    data = json.loads(path.read_text(encoding="utf-8"))
+    try:
+        contents = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        if not configured_path and path != LOCAL_SEASONAL_CONFIG:
+            raise
+        logger.warning(
+            "Seasonal config %s not found; falling back to %s",
+            path,
+            default_path,
+        )
+        contents = default_path.read_text(encoding="utf-8")
+
+    data = json.loads(contents)
     if not isinstance(data, dict):
         raise TypeError("Seasonal configuration must be a JSON object")
     timezone_name = (
