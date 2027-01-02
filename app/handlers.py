@@ -114,21 +114,38 @@ class GeminiCompletion:
             for message in history
         ]
         contents.append({"role": "user", "parts": [{"text": prompt}]})
+        request_body: dict[str, object] = {
+            "systemInstruction": {"parts": [{"text": system_instruction}]},
+            "contents": contents,
+        }
+        # Chat replies need little reasoning; the default level is much slower.
+        if self._model.startswith("gemini-3"):
+            level = "minimal" if self._model == "gemini-3.6-flash" else "low"
+            request_body["generationConfig"] = {
+                "thinkingConfig": {"thinkingLevel": level}
+            }
         async with httpx.AsyncClient(
             transport=self._transport,
             timeout=30.0,
         ) as client:
-            response = await client.post(
-                "https://generativelanguage.googleapis.com/v1beta/"
-                f"models/{self._model}:generateContent",
-                headers={"x-goog-api-key": self._api_key},
-                json={
-                    "systemInstruction": {
-                        "parts": [{"text": system_instruction}]
-                    },
-                    "contents": contents,
-                },
-            )
+            for attempt in (1, 2):
+                try:
+                    response = await client.post(
+                        "https://generativelanguage.googleapis.com/v1beta/"
+                        f"models/{self._model}:generateContent",
+                        headers={"x-goog-api-key": self._api_key},
+                        json=request_body,
+                    )
+                except httpx.TimeoutException:
+                    logger.warning(
+                        "Gemini request timed out: attempt=%d model=%s",
+                        attempt,
+                        self._model,
+                    )
+                    if attempt == 2:
+                        raise
+                else:
+                    break
             response.raise_for_status()
             try:
                 payload = response.json()
