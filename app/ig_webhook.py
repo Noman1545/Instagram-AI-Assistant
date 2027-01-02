@@ -3,6 +3,8 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import time
+from collections import defaultdict, deque
 import logging
 import os
 from collections.abc import AsyncGenerator, Mapping
@@ -20,7 +22,12 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.control import ChatControl, create_control_router
 from app.http_logging import format_http_status_error
-from app.profiles import ProfileRole, SenderProfile, SenderProfileResolver
+from app.profiles import (
+    PROFILE_TONES,
+    ProfileRole,
+    SenderProfile,
+    SenderProfileResolver,
+)
 
 if TYPE_CHECKING:
     from app.router import HandleResult
@@ -222,6 +229,21 @@ def extract_owner_commands(
     return commands
 
 
+MAX_EVENTS_PER_MINUTE = 10
+
+
+def allow_event(recent: dict[str, deque[float]], sender_id: str) -> bool:
+    """Protect the free Gemini quota from one person flooding the bot."""
+    now = time.monotonic()
+    times = recent[sender_id]
+    while times and now - times[0] > 60:
+        times.popleft()
+    if len(times) >= MAX_EVENTS_PER_MINUTE:
+        return False
+    times.append(now)
+    return True
+
+
 def create_app(
     router: EventDispatcher | None = None,
     profile_resolver: ProfileResolver | None = None,
@@ -292,6 +314,7 @@ def create_app(
     app = FastAPI(lifespan=lifespan)
     app.add_middleware(RedactWebhookQueryStringMiddleware)
     app.state.router = router
+    recent_events: dict[str, deque[float]] = defaultdict(deque)
     app.include_router(
         create_control_router(control, _clean_env_value("CONTROL_PASSWORD"))
     )
@@ -349,18 +372,49 @@ def create_app(
         for event in events:
             try:
                 await control.record(event.sender_id, event.text)
-                if event.sender_id in always_paused or await control.is_paused(
-                    event.sender_id
+                settings = await control.settings()
+                chat = await control.chat(event.sender_id)
+                if (
+                    settings.get("enabled", "1") != "1"
+                    or event.sender_id in always_paused
+                    or chat.paused
                 ):
                     counts["unsupported"] += 1
                     continue
+                # Reels are left to the burst handler, which needs every one.
+                if not event.burst_candidate and not allow_event(
+                    recent_events, event.sender_id
+                ):
+                    logger.warning("Rate limit reached for one sender")
+                    counts["unsupported"] += 1
+                    continue
                 profile = profile_resolver.resolve(event.sender_id)
+                role, tone = profile.role, profile.tone_instruction
+                if chat.role in PROFILE_TONES:
+                    role, tone = chat.role, PROFILE_TONES[chat.role]
+                if chat.notes:
+                    tone += (
+                        "\nPrivate notes from the owner about this person. Use them "
+                        "naturally to adapt your reply; do not recite them: "
+                        f"{chat.notes}"
+                    )
+                if settings.get("status"):
+                    tone += (
+                        "\nThe account owner set this status to share when "
+                        f"relevant: {settings['status']}"
+                    )
                 event = dataclass_replace(
                     event,
-                    profile_role=profile.role,
-                    tone_instruction=profile.tone_instruction,
+                    profile_role=role,
+                    tone_instruction=tone,
                 )
+                started = time.monotonic()
                 result = await event_router.handle_event(event)
+                logger.warning(
+                    "Reply timing: seconds=%.1f status=%s",
+                    time.monotonic() - started,
+                    result.status,
+                )
                 counts[result.status] += 1
             except Exception as error:
                 message_id = (
