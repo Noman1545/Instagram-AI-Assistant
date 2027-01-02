@@ -11,7 +11,7 @@ from typing import Protocol
 from app.profiles import ProfileRole
 
 BURST_THRESHOLD = 4
-BURST_WINDOW = timedelta(seconds=10)
+BURST_WINDOW = timedelta(minutes=10)
 BURST_COOLDOWN = timedelta(seconds=60)
 
 REEL_BURST_REPLIES: dict[ProfileRole, tuple[str, ...]] = {
