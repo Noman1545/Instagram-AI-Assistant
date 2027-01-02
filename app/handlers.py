@@ -36,7 +36,7 @@ logger = logging.getLogger(__name__)
 FALLBACK_REPLY = "I couldn't reply just now. Please try again in a little while."
 DEFAULT_REPLY = FALLBACK_REPLY
 DEFAULT_GRAPH_VERSION = "v22.0"
-DEFAULT_GEMINI_MODEL = "gemini-3.6-flash"
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 IG_ACCESS_TOKEN_ENV_VAR = "IG_ACCESS_TOKEN"
 GEMINI_API_KEY_ENV_VAR = "GEMINI_API_KEY"
 SYSTEM_PROMPT = (
@@ -49,7 +49,12 @@ SYSTEM_PROMPT = (
     "If the user asks to be roasted, give a light, friendly roast that avoids "
     "looks, family, religion and other sensitive topics.\n"
     "If the user wants Truth or Dare, play it with fresh, safe and friendly "
-    "questions and dares."
+    "questions and dares.\n"
+    "You can also play a quiz (one question at a time, keep the score from this "
+    "chat), would-you-rather and guess-the-word, and write original shayari or "
+    "jokes. If the user says 'menu', list these games briefly.\n"
+    "If asked, say honestly that you are an automated assistant.\n"
+    "Use emojis sparingly: most replies need none, and never more than one."
 )
 MAX_AUDIO_BYTES = 25 * 1024 * 1024
 TRUSTED_AUDIO_HOSTS = ("cdninstagram.com", "fbcdn.net", "fbsbx.com")
@@ -118,10 +123,15 @@ class GeminiCompletion:
         ]
         contents.append({"role": "user", "parts": [{"text": prompt}]})
         # If the main model is slow or overloaded, try a lighter backup model.
-        models = (self._model, GEMINI_BACKUP_MODEL)
+        backup = (
+            "gemini-3.6-flash"
+            if self._model == GEMINI_BACKUP_MODEL
+            else GEMINI_BACKUP_MODEL
+        )
+        models = (self._model, backup)
         async with httpx.AsyncClient(
             transport=self._transport,
-            timeout=25.0,
+            timeout=20.0,
         ) as client:
             for attempt, model in enumerate(models, start=1):
                 last = attempt == len(models)
@@ -145,6 +155,7 @@ class GeminiCompletion:
                         f"models/{model}:generateContent",
                         headers={"x-goog-api-key": self._api_key},
                         json=request_body,
+                        timeout=20.0 if last else 8.0,
                     )
                 except httpx.TimeoutException:
                     logger.warning("Gemini request timed out: model=%s", model)
